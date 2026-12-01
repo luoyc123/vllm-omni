@@ -276,6 +276,10 @@ class AttentionMetadata:
     #     the kernel scale_value is multiplied by its square, and the output
     #     is scaled back (exact for power-of-two factors). Absent means no
     #     pre-scaling. See FlashAttentionImpl._forward_prefix_kv_slice_npu.
+    #   "ulysses_head_groups": int — model opt-in for Attention-layer Ulysses
+    #     head-group pipelining: heads run in this many groups so each group's
+    #     all-to-all overlaps another group's attention. Read by the Attention
+    #     layer only; see Attention._forward_ulysses_head_groups.
 
     # Piecewise attention metadata (mixed causal/full masks).
     # full_attn_spans: per-sample [start, end) spans in global coordinates using full attention.

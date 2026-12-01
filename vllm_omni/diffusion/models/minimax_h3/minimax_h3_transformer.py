@@ -10,15 +10,17 @@ layout.
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Iterable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 from cache_dit import ForwardPattern
-from vllm.distributed import get_tensor_model_parallel_world_size
+from vllm.distributed import get_tensor_model_parallel_world_size, get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -36,6 +38,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig
+from vllm_omni.diffusion.distributed.comm_overlap import get_comm_overlap_stream
 from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelInput,
     SequenceParallelOutput,
@@ -100,6 +103,65 @@ def _attention_isolates_packed_requests(attention_layer: Any) -> bool:
     if backend is None or not backend.supports_multi_doc_packed_varlen():
         return False
     return not _ring_sequence_parallel_is_active(attention_layer)
+
+
+# Communication/compute overlap for the DiT blocks (off by default). Enable it
+# with ``--cache-config '{"minimax_h3_comm_overlap": "4,4"}'``; the
+# ``H3_OVERLAP`` environment variable is read only when the key is absent.
+MINIMAX_H3_COMM_OVERLAP_KEY = "minimax_h3_comm_overlap"
+MINIMAX_H3_COMM_OVERLAP_ENV = "H3_OVERLAP"
+
+
+def _parse_comm_overlap(value: Any) -> tuple[int, int] | None:
+    """Parse ``"<token chunks>,<head groups>"`` (or a 1-2 item list, or an int).
+
+    Returns ``(token_chunks, head_groups)``, or ``None`` when overlap is off:
+    unset, ``0``, ``"off"``, or ``1,1``. The head-group count defaults to 1.
+    """
+    if value is None or value is False or (type(value) is int and value == 0):
+        return None
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("", "0", "off", "false", "none"):
+            return None
+        parts: list[Any] = text.split(",")
+    elif type(value) is int:
+        parts = [value]
+    elif isinstance(value, (list, tuple)):
+        parts = list(value)
+    else:
+        raise ValueError(f"{MINIMAX_H3_COMM_OVERLAP_KEY} must be '<chunks>,<groups>', got {value!r}")
+    try:
+        numbers = [int(part) for part in parts]
+    except (TypeError, ValueError):
+        raise ValueError(f"{MINIMAX_H3_COMM_OVERLAP_KEY} must be '<chunks>,<groups>', got {value!r}") from None
+    if len(numbers) not in (1, 2) or min(numbers) < 1:
+        raise ValueError(f"{MINIMAX_H3_COMM_OVERLAP_KEY} needs one or two integers >= 1, got {value!r}")
+    chunks, groups = numbers[0], numbers[1] if len(numbers) == 2 else 1
+    if chunks == 1 and groups == 1:
+        return None
+    return chunks, groups
+
+
+def _resolve_comm_overlap(cache_config: Any) -> tuple[int, int] | None:
+    """Read the overlap setting from ``cache_config``, else from ``H3_OVERLAP``."""
+    if isinstance(cache_config, Mapping):
+        present = MINIMAX_H3_COMM_OVERLAP_KEY in cache_config
+        value = cache_config.get(MINIMAX_H3_COMM_OVERLAP_KEY)
+    else:
+        present = hasattr(cache_config, MINIMAX_H3_COMM_OVERLAP_KEY)
+        value = getattr(cache_config, MINIMAX_H3_COMM_OVERLAP_KEY, None)
+    if not present:
+        value = os.environ.get(MINIMAX_H3_COMM_OVERLAP_ENV)
+    return _parse_comm_overlap(value)
+
+
+def _token_chunk_bounds(rows: int, chunks: int) -> list[tuple[int, int]]:
+    """Split ``rows`` into at most ``chunks`` ranges of a 128-row multiple (last one shorter)."""
+    size = -(-rows // chunks)
+    # Whole 128-row tiles keep each chunk's GEMMs on full tensor-core tiles.
+    size = max(-(-size // 128) * 128, 128)
+    return [(start, min(start + size, rows)) for start in range(0, rows, size)]
 
 
 @dataclass
@@ -547,6 +609,7 @@ class MiniMaxH3Attention(nn.Module):
         vsa_prefix_segments: tuple[int, ...] = (),
         gate_compress: torch.Tensor | None = None,
         vdn_window: VDNLayout | None = None,
+        ulysses_head_groups: int = 1,
     ) -> torch.Tensor:
         """Run packed attention as a small eager island.
 
@@ -642,6 +705,8 @@ class MiniMaxH3Attention(nn.Module):
                 ),
                 # The VDNH3_ATTN frame window; every other backend ignores it.
                 **({"vdn_window": vdn_window} if vdn_window is not None else {}),
+                # Ulysses head-group pipelining, read by the Attention layer.
+                **({"ulysses_head_groups": ulysses_head_groups} if ulysses_head_groups > 1 else {}),
             },
             video_layout=video_layout,
         )
@@ -695,11 +760,19 @@ class MiniMaxH3Attention(nn.Module):
         video_layout: VideoTokenLayout | None = None,
         vsa_prefix_segments: tuple[int, ...] = (),
         vdn_window: VDNLayout | None = None,
+        project_output: bool = True,
+        ulysses_head_groups: int = 1,
     ) -> torch.Tensor:
         """x: [T, hidden] packed thd rows -> [T, hidden].
 
         Operation order: fused qkv projection -> per-head q/k RMSNorm -> RoPE
         on q/k -> variable-length non-causal flash attention -> output projection.
+
+        ``project_output=False`` stops before the output projection and returns
+        this rank's [T, local_heads * head_dim] attention output, for callers
+        that run the projection and its TP all-reduce themselves (not
+        supported with VDN). ``ulysses_head_groups`` > 1 asks the Attention
+        layer to pipeline Ulysses attention in that many head groups.
 
         With Ulysses sequence parallelism, x holds this rank's row shard;
         qkv/norm/RoPE run locally, an all-to-all trades sequence for heads.
@@ -737,7 +810,12 @@ class MiniMaxH3Attention(nn.Module):
             vsa_prefix_segments=vsa_prefix_segments,
             gate_compress=gate_compress,
             vdn_window=vdn_window,
+            ulysses_head_groups=ulysses_head_groups,
         )
+        if not project_output:
+            if self.vdn is not None:
+                raise ValueError("project_output=False is not supported with VDN-H3 attention")
+            return out.reshape(total, self.num_heads * self.head_dim)
         if self.vdn is not None:
             out = self.vdn.gate_softmax(out, x)
         out = out.reshape(total, self.num_heads * self.head_dim)
@@ -1006,8 +1084,12 @@ class MiniMaxH3DiTBlock(nn.Module):
         prefix: str,
         adaln_cache: MiniMaxH3RuntimeAdalnCache | None = None,
         attention_cls: type[MiniMaxH3Attention] = MiniMaxH3Attention,
+        comm_overlap: tuple[int, int] | None = None,
     ) -> None:
         super().__init__()
+        # (token chunks, Ulysses head groups) for communication/compute
+        # overlap, or None for the plain path; see ``_forward_overlapped``.
+        self.comm_overlap = comm_overlap
         self.norm1 = _norm(arch.hidden_size, eps=arch.norm_eps)
         self.norm2 = _norm(arch.hidden_size, eps=arch.norm_eps)
         # The prefix also carries the block index that block-sparse attention
@@ -1058,6 +1140,21 @@ class MiniMaxH3DiTBlock(nn.Module):
         norm1 -> scale/shift -> attention -> gated residual, followed by
         norm2 -> scale/shift -> MLP -> gated residual.
         """
+        if self.comm_overlap is not None and self._can_overlap(x):
+            return self._forward_overlapped(
+                x,
+                t_emb=t_emb,
+                combined_indices=combined_indices,
+                rope_table=rope_table,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                packed_total=packed_total,
+                num_requests=num_requests,
+                sp_seq_lens=sp_seq_lens,
+                video_layout=video_layout,
+                vsa_prefix_segments=vsa_prefix_segments,
+                vdn_window=vdn_window,
+            )
         (
             shift_msa,
             scale_msa,
@@ -1101,6 +1198,143 @@ class MiniMaxH3DiTBlock(nn.Module):
         residual = x
         h = self.mlp(h)
         return indexed_gate(residual, gate_mlp, h, combined_indices)
+
+    def _can_overlap(self, x: torch.Tensor) -> bool:
+        """Whether ``_forward_overlapped`` covers this block and input.
+
+        It needs CUDA, the stock attention forward, bias-free row-parallel
+        projections that actually all-reduce (TP > 1), and no VDN or VSA
+        gate. Anything else runs the plain path.
+        """
+        attn, mlp = self.attn, self.mlp
+        return (
+            x.is_cuda
+            and type(attn).forward is MiniMaxH3Attention.forward
+            and attn.vdn is None
+            and attn.to_gate_compress is None
+            and attn.out_proj.bias is None
+            and mlp.fc2.bias is None
+            and attn.out_proj.tp_size > 1
+            and attn.out_proj.input_is_parallel
+            and mlp.fc2.input_is_parallel
+        )
+
+    @torch.compiler.disable
+    def _forward_overlapped(
+        self,
+        x: torch.Tensor,
+        *,
+        t_emb: torch.Tensor,
+        combined_indices: torch.Tensor,
+        rope_table: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        packed_total: int,
+        num_requests: int,
+        sp_seq_lens: list[int] | None,
+        video_layout: VideoTokenLayout | None,
+        vsa_prefix_segments: tuple[int, ...],
+        vdn_window: VDNLayout | None,
+    ) -> torch.Tensor:
+        """``forward`` with its TP all-reduces overlapped with compute.
+
+        Everything after attention (output projection -> TP all-reduce ->
+        gated residual + norm2 + AdaLN -> MLP -> TP all-reduce -> gated
+        residual) is row-wise, so it runs in token chunks. Each chunk's
+        all-reduce is issued on the shared side stream while the current
+        stream computes the next chunk. Under Ulysses, attention also runs in
+        head groups (``Attention._forward_ulysses_head_groups``).
+
+        The kernels and per-row math are those of ``forward``; only the
+        all-reduce boundaries move. The output matches ``forward`` bit for bit
+        whenever the all-reduce result does not depend on the element's
+        position in the buffer (TP2, or NCCL tree). A ring all-reduce over
+        more ranks can round differently once the buffer is chunked.
+        """
+        chunks, head_groups = self.comm_overlap
+        attn, mlp = self.attn, self.mlp
+        out_proj, fc2 = attn.out_proj, mlp.fc2
+        tp_group = get_tp_group().device_group
+        (
+            shift_msa,
+            scale_msa,
+            gate_msa,
+            shift_mlp,
+            scale_mlp,
+            gate_mlp,
+        ) = self.adaln_proj(t_emb)
+
+        residual = x
+        h = rms_norm_indexed_scale_shift(
+            x,
+            self.norm1.weight,
+            shift_msa,
+            scale_msa,
+            combined_indices,
+            self.norm1.variance_epsilon,
+        )
+        attn_out = attn(
+            h,
+            rope_table=rope_table,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            packed_total=packed_total,
+            num_requests=num_requests,
+            sp_seq_lens=sp_seq_lens,
+            video_layout=video_layout,
+            vsa_prefix_segments=vsa_prefix_segments,
+            vdn_window=vdn_window,
+            project_output=False,
+            ulysses_head_groups=head_groups,
+        )
+
+        main = torch.cuda.current_stream()
+        comm = get_comm_overlap_stream()
+        bounds = _token_chunk_bounds(x.shape[0], chunks)
+        # The all-reduces run in place on the side stream. Every buffer stays
+        # referenced in these lists until the current stream has waited on
+        # its event, so the caching allocator cannot recycle it early.
+        projected, projected_done = [], []
+        for start, end in bounds:
+            # Row-parallel GEMM without the layer's built-in all-reduce.
+            y = out_proj.quant_method.apply(out_proj, attn_out[start:end], None)
+            comm.wait_stream(main)
+            with torch.cuda.stream(comm):
+                dist.all_reduce(y, group=tp_group)
+            done = torch.cuda.Event()
+            done.record(comm)
+            projected.append(y)
+            projected_done.append(done)
+
+        residuals, mlp_out, mlp_done = [], [], []
+        for index, (start, end) in enumerate(bounds):
+            main.wait_event(projected_done[index])
+            x_part, h_part = indexed_gate_rms_norm_scale_shift(
+                residual[start:end],
+                gate_msa,
+                projected[index],
+                self.norm2.weight,
+                shift_mlp,
+                scale_mlp,
+                combined_indices[start:end],
+                self.norm2.variance_epsilon,
+            )
+            hidden, _ = mlp.fc1(h_part)
+            z = fc2.quant_method.apply(fc2, mlp.act_fn(hidden), None)
+            comm.wait_stream(main)
+            with torch.cuda.stream(comm):
+                dist.all_reduce(z, group=tp_group)
+            done = torch.cuda.Event()
+            done.record(comm)
+            residuals.append(x_part)
+            mlp_out.append(z)
+            mlp_done.append(done)
+
+        out = torch.empty_like(x)
+        for index, (start, end) in enumerate(bounds):
+            main.wait_event(mlp_done[index])
+            indexed_gate(residuals[index], gate_mlp, mlp_out[index], combined_indices[start:end], out=out[start:end])
+        return out
 
 
 class MiniMaxH3FinalLayer(nn.Module):
@@ -1363,6 +1597,33 @@ class MiniMaxH3DiTModel(nn.Module):
                 f"{get_tensor_model_parallel_world_size()}) % "
                 f"{ulysses_degree} != 0"
             )
+        comm_overlap = _resolve_comm_overlap(cache_config)
+        if comm_overlap is not None:
+            tp_size = get_tensor_model_parallel_world_size()
+            chunks, head_groups = comm_overlap
+            ring_degree = int(getattr(self.parallel_config, "ring_degree", 1))
+            if chunks == 1:
+                chunk_state = "off"
+            else:
+                chunk_state = "active" if tp_size > 1 else "inactive, tensor_parallel_size=1"
+            if head_groups == 1:
+                group_state = "off"
+            elif ulysses_degree > 1 and ring_degree == 1:
+                group_state = "active"
+            else:
+                group_state = f"inactive, ulysses_degree={ulysses_degree}, ring_degree={ring_degree}"
+            # A warning, not info: it is an opt-in path whose outputs can differ
+            # from the plain path in low-order bits, and diffusion workers often
+            # surface only warnings.
+            logger.warning(
+                "MiniMax H3 comm overlap enabled: TP all-reduce in %d token chunks (%s); "
+                "Ulysses attention in %d head groups (%s). With a ring all-reduce over "
+                "more than 2 ranks, outputs can differ from the plain path in low-order bits.",
+                chunks,
+                chunk_state,
+                head_groups,
+                group_state,
+            )
 
         self.video_patch_proj = ColumnParallelLinear(
             arch.latents_dim * arch.patch_size[0] * arch.patch_size[1] * arch.patch_size[2],
@@ -1409,6 +1670,7 @@ class MiniMaxH3DiTModel(nn.Module):
                     prefix=f"blocks.{i}",
                     adaln_cache=self.adaln_cache,
                     attention_cls=attention_cls,
+                    comm_overlap=comm_overlap,
                 )
                 for i in range(arch.num_layers)
             ]

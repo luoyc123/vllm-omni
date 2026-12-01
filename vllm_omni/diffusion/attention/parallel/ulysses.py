@@ -269,6 +269,11 @@ class UlyssesParallelAttention:
     def name(self) -> str:
         return "ulysses"
 
+    @property
+    def world_size(self) -> int:
+        """Ranks in the Ulysses group; Q/K/V heads are scattered across them."""
+        return self._sp_group.ulysses_world_size
+
     def pre_attention(
         self,
         query: torch.Tensor,

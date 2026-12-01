@@ -211,11 +211,21 @@ def indexed_gate(
     gate: torch.Tensor,
     other: torch.Tensor,
     indices: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Return ``x + gate[indices] * other`` without indexed temporaries."""
+    """Return ``x + gate[indices] * other`` without indexed temporaries.
+
+    ``out`` receives the result instead of a new tensor. It must match ``x`` in
+    shape and dtype and may be a row slice of a larger buffer, so row-chunked
+    callers can write their pieces straight into one preallocated output.
+    """
+    if out is not None and (out.shape != x.shape or out.dtype != x.dtype):
+        raise ValueError(f"out must match x, got {tuple(out.shape)}/{out.dtype} vs {tuple(x.shape)}/{x.dtype}")
     if x.is_cpu:
-        return (x + gate.index_select(0, indices) * other).to(x.dtype)
-    output = torch.empty_like(x)
+        result = (x + gate.index_select(0, indices) * other).to(x.dtype)
+        return result if out is None else out.copy_(result)
+    output = torch.empty_like(x) if out is None else out
     rows, hidden_size = x.shape
     if rows == 0:
         return output

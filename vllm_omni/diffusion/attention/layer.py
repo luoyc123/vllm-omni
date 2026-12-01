@@ -36,6 +36,7 @@ from vllm_omni.diffusion.attention.selector import get_attn_backend_for_role
 from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.layout import assert_backend_layout_supported
+from vllm_omni.diffusion.distributed.comm_overlap import get_comm_overlap_stream
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
 from vllm_omni.diffusion.forward_context import (
     get_forward_context,
@@ -586,6 +587,10 @@ class Attention(nn.Module):
             if strategy_name == "ulysses" and get_ulysses_mode(default="strict") != "strict":
                 raise NotImplementedError("paged Scheduler KV currently supports only strict Ulysses")
 
+        head_groups = self._ulysses_head_group_count(strategy, query, key, attn_metadata, paged_adapter)
+        if head_groups > 1:
+            return self._forward_ulysses_head_groups(query, key, value, attn_metadata, strategy, head_groups)
+
         # 1. Prepare inputs (Communication / Resharding)
         # For Ulysses: AllToAll Q/K/V; Slicing joint_q/k/v
         # For Ring: Concat joint_q
@@ -654,6 +659,92 @@ class Attention(nn.Module):
                 out = out.masked_fill(~attn_metadata.cross_query_mask[:, :, None, None], 0)
 
         return out
+
+    def _ulysses_head_group_count(
+        self,
+        strategy,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        attn_metadata: AttentionMetadata | None,
+        paged_adapter,
+    ) -> int:
+        """Number of head groups for pipelined Ulysses attention; 1 runs unsplit.
+
+        A model opts in per forward with ``attn_metadata.extra["ulysses_head_groups"]``.
+        Only plain Ulysses self-attention qualifies: no ring, joint tensors,
+        dense mask, paged KV or explicit cross-attention contract, and the head
+        count must split evenly across the Ulysses group.
+        """
+        if attn_metadata is None:
+            return 1
+        requested = int(attn_metadata.extra.get("ulysses_head_groups", 1))
+        if requested <= 1 or not query.is_cuda or strategy.name != "ulysses":
+            return 1
+        if (
+            self.use_ring
+            or self._explicit_cross_contract
+            or paged_adapter is not None
+            or query.ndim != 4
+            or query.shape[2] != key.shape[2]
+            or attn_metadata.joint_query is not None
+            or attn_metadata.attn_mask is not None
+        ):
+            return 1
+        world_size = strategy.world_size
+        heads = query.shape[2]
+        if heads % world_size:
+            return 1
+        return min(requested, heads // world_size)
+
+    def _forward_ulysses_head_groups(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+        strategy,
+        head_groups: int,
+    ) -> torch.Tensor:
+        """Ulysses attention in head groups, overlapping all-to-all with attention.
+
+        Heads are cut into ``head_groups`` contiguous groups, each a multiple of
+        the Ulysses world size. Every group's Q/K/V all-to-all is enqueued up
+        front on the shared side stream; the current stream then attends group
+        by group while the remaining all-to-alls, and each finished group's
+        output all-to-all, run beside it. Each group goes through the unchanged
+        strategy and kernel, so per-head results match the unsplit path.
+        """
+        world_size = strategy.world_size
+        units = query.shape[2] // world_size
+        cuts = [round(i * units / head_groups) * world_size for i in range(head_groups + 1)]
+        main = torch.cuda.current_stream()
+        comm = get_comm_overlap_stream()
+        comm.wait_stream(main)
+        staged = []
+        for start, end in zip(cuts, cuts[1:]):
+            # pre_attention may rewrite ``extra``; give each group its own copy.
+            group_metadata = replace(attn_metadata, extra=dict(attn_metadata.extra))
+            with torch.cuda.stream(comm):
+                q, k, v, group_metadata, ctx = strategy.pre_attention(
+                    query[:, :, start:end], key[:, :, start:end], value[:, :, start:end], group_metadata
+                )
+            ready = torch.cuda.Event()
+            ready.record(comm)
+            for tensor in (q, k, v):
+                tensor.record_stream(main)
+            staged.append((q, k, v, group_metadata, ctx, ready))
+        outputs = []
+        for q, k, v, group_metadata, ctx, ready in staged:
+            main.wait_event(ready)
+            out = self._run_local_attention(q, k, v, self._with_kv_cache_dtype(group_metadata))
+            comm.wait_stream(main)
+            out.record_stream(comm)
+            with torch.cuda.stream(comm):
+                out = strategy.post_attention(out, ctx)
+            out.record_stream(main)
+            outputs.append(out)
+        main.wait_stream(comm)
+        return torch.cat(outputs, dim=2)
 
     def _validate_cross_inputs(
         self,

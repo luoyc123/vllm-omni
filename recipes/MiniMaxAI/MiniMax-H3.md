@@ -426,6 +426,59 @@ No restart is needed: `task=fl2va` routes to `FL2VA/transformer`, while
 `task=ref2va` routes to
 `Ref2VA/transformer`. T2VA uses the FL2VA DiT.
 
+### Communication/compute overlap (TP and Ulysses)
+
+The DiT block issues its tensor-parallel all-reduces (after the attention
+output projection and after `fc2`) and its Ulysses all-to-alls on the same
+stream as the computation, so communication time adds directly to every step.
+An optional overlap path hides most of it. It is off by default; enable it at
+server startup:
+
+```bash
+--cache-config '{"minimax_h3_comm_overlap": "4,4"}'
+```
+
+The value is `"<token chunks>,<head groups>"`:
+
+- **Token chunks:** everything after attention (output projection -> TP
+  all-reduce -> gated residual, norm and AdaLN -> MLP -> TP all-reduce -> gated
+  residual) is row-wise, so it runs in this many token chunks. Each chunk's
+  all-reduce runs on a high-priority side stream while the next chunk
+  computes. Active when `--tensor-parallel-size` > 1.
+- **Head groups:** attention runs in this many head groups, and each group's
+  all-to-all overlaps another group's attention. Active with Ulysses
+  (`--usp` > 1, `--ring 1`).
+
+`"4,4"` is the tested setting. If `minimax_h3_comm_overlap` is absent, the
+`H3_OVERLAP` environment variable is read instead (same format). Each DiT
+worker logs a warning that confirms the setting and which part is active:
+`MiniMax H3 comm overlap enabled: TP all-reduce in 4 token chunks (active); Ulysses attention in 4 head groups (active). ...`
+
+Measured on 8 x RTX 5090 (no GPU peer-to-peer; collectives cross PCIe through
+the host), T2VA 1344x768, `CUDNN_ATTN`, `--enforce-eager`:
+
+| Layout | Request | Off | `"4,4"` | Faster |
+| ------ | ------- | --: | ------: | -----: |
+| 4 GPUs, TP4 | 5 s, 8 steps | 50.6 s | 42.4 s | 16% |
+| 4 GPUs, TP4 | 10 s, 50 steps | 770.7 s | 669.1 s | 13% |
+| 8 GPUs, TP4 x Ulysses 2 | 5 s, 8 steps | 30.2 s | 25.0 s | 17% |
+| 8 GPUs, TP4 x Ulysses 2 | 10 s, 50 steps | 430.3 s | 365.0 s | 15% |
+
+Kernels and per-row math are unchanged; only the all-reduce boundaries move,
+and head grouping does not change any value. Outputs were bit-identical to
+the plain path at TP2, and at TP4 when both runs set
+`NCCL_ALGO=allreduce:tree`. With the default ring all-reduce at TP4 they are
+not bit-identical, but differ from the plain path about as much as switching
+the NCCL algorithm does.
+
+The gain depends on how much of a step is communication. On the PCIe GPUs
+above, communication was 36% of an 8-GPU DiT step before overlap. With NVLink,
+the share is much smaller and the extra cost of chunking (smaller GEMMs,
+collectives sharing SMs) may cancel the gain; measure before enabling. The
+overlap path runs eagerly and has not been tested with regional
+`torch.compile`. It falls back to the plain path on non-CUDA devices and for
+VDN-H3 and VSA checkpoints.
+
 ### Step execution and continuous batching
 
 H3 implements the step-wise execution contract, so the scheduler can admit and
