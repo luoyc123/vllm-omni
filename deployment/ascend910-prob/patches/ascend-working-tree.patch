@@ -1,0 +1,140 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index 7bb660b..a0a1a43 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -18,7 +18,7 @@ requires = [
+     "setuptools>=64",
+     "setuptools-scm>=8",
+     "transformers==5.19.0",
+-    "torch-npu==2.10.0.post7",
++    "torch-npu==2.10.0.post4",
+     "torch==2.10.0",
+     "torchvision",
+     "wheel",
+@@ -32,7 +32,6 @@ requires = [
+     "arctic-inference==0.1.1",
+     "memfabric-hybrid==1.3.0",
+     "memcache-hybrid==1.3.0",
+-    "triton-ascend==3.6.0.post2"
+ ]
+ build-backend = "setuptools.build_meta"
+ 
+diff --git a/requirements.txt b/requirements.txt
+index a19d5b4..6cd9959 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -14,10 +14,9 @@ psutil
+ setuptools>=64
+ setuptools-scm>=8
+ torch==2.10.0
+-torch-npu==2.10.0.post7
++torch-npu==2.10.0.post4
+ torchvision==0.25.0
+ torchaudio==2.10.0
+-triton-ascend==3.6.0.post2
+ wheel
+ xgrammar>=0.1.30
+ pandas-stubs
+diff --git a/tests/ut/device/test_device_config.py b/tests/ut/device/test_device_config.py
+index 1cff8ad..242f09d 100644
+--- a/tests/ut/device/test_device_config.py
++++ b/tests/ut/device/test_device_config.py
+@@ -25,6 +25,7 @@ def clear_device_config_cache():
+ @pytest.mark.parametrize(
+     ("soc_version", "expected"),
+     [
++        ("Ascend910ProB", AscendDeviceType.PROB),
+         ("ascend910b1", AscendDeviceType.A2),
+         ("ASCEND910_9391", AscendDeviceType.A3),
+         ("ASCEND910_9363", AscendDeviceType.A3),
+@@ -39,6 +40,7 @@ def test_device_type_from_soc_version(soc_version, expected):
+ @pytest.mark.parametrize(
+     ("soc_version", "expected"),
+     [
++        (103, AscendDeviceType.PROB),
+         (220, AscendDeviceType.A2),
+         (255, AscendDeviceType.A3),
+         (256, AscendDeviceType.A3),
+diff --git a/vllm_ascend/device/hardware.py b/vllm_ascend/device/hardware.py
+index d58a219..84cdd8b 100644
+--- a/vllm_ascend/device/hardware.py
++++ b/vllm_ascend/device/hardware.py
+@@ -20,9 +20,11 @@ class AscendDeviceType(Enum):
+     A3 = 1
+     _310P = 2
+     A5 = 3
++    PROB = 4
+ 
+ 
+ _SOC_VERSION_TO_DEVICE_TYPE = {
++    "ascend910prob": AscendDeviceType.PROB,
+     "910b": AscendDeviceType.A2,
+     "910c": AscendDeviceType.A3,
+     "310p": AscendDeviceType._310P,
+@@ -65,6 +67,8 @@ def device_type_from_soc_version(soc_version: str) -> AscendDeviceType:
+ def device_type_from_runtime_soc(soc_version: int) -> AscendDeviceType:
+     """Resolve the numeric SOC version reported by torch-npu."""
+ 
++    if soc_version == 103:
++        return AscendDeviceType.PROB
+     if 220 <= soc_version <= 225:
+         return AscendDeviceType.A2
+     if 250 <= soc_version <= 256:
+diff --git a/vllm_ascend/device/hardware_profile.py b/vllm_ascend/device/hardware_profile.py
+index 6d1bcb9..38e79bf 100644
+--- a/vllm_ascend/device/hardware_profile.py
++++ b/vllm_ascend/device/hardware_profile.py
+@@ -294,6 +294,20 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
+ _DEFAULT_WORKER_CLS = "vllm_ascend.worker.worker.NPUWorker"
+ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyType(
+     {
++        # Local diffusion-only experimental profile. No A2/A3 custom kernel
++        # capability is implied by recognizing the original Ascend 910 SoC.
++        AscendDeviceType.PROB: HardwareProfile(
++            _device_type=AscendDeviceType.PROB,
++            attention_backend_family=AttentionBackendFamily.COMPATIBILITY,
++            cpu_binding_mode=CPUBindingMode.TOPO_AFFINITY,
++            default_worker_cls=_DEFAULT_WORKER_CLS,
++            device_adaptor_family=DeviceAdaptorFamily.COMPATIBILITY,
++            device_addressing_mode=DeviceAddressingMode.DIRECT,
++            weight_layout_policy=WeightLayoutPolicy.CONFIGURABLE,
++            moe_comm_policy=MoECommPolicy.ALLGATHER,
++            quantization_backend_family=QuantizationBackendFamily.COMPATIBILITY,
++            capabilities=frozenset(),
++        ),
+         AscendDeviceType.A2: HardwareProfile(
+             _device_type=AscendDeviceType.A2,
+             attention_backend_family=AttentionBackendFamily.STANDARD,
+diff --git a/vllm_ascend/distributed/device_communicators/npu_communicator.py b/vllm_ascend/distributed/device_communicators/npu_communicator.py
+index cd38345..bc682f7 100644
+--- a/vllm_ascend/distributed/device_communicators/npu_communicator.py
++++ b/vllm_ascend/distributed/device_communicators/npu_communicator.py
+@@ -60,3 +60,13 @@ class NPUCommunicator(DeviceCommunicatorBase):
+         # FlashInfer PCIe IPC backend on NPU.
+         self.fi_pcie_ipc_ar_comm = None
+         self.all2all_manager = _NpuAll2AllManager()
++
++    def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
++        # Original Ascend910 HCCL does not implement BF16 SUM reduction.
++        # H3's tensor-parallel linears require an in-place BF16 result.
++        if input_.dtype == torch.bfloat16 and torch.npu.get_soc_version() == 103:
++            reduced = input_.float()
++            dist.all_reduce(reduced, group=self.device_group)
++            input_.copy_(reduced)
++            return input_
++        return super().all_reduce(input_)
+diff --git a/vllm_ascend/utils.py b/vllm_ascend/utils.py
+index 03157d4..8a3d212 100644
+--- a/vllm_ascend/utils.py
++++ b/vllm_ascend/utils.py
+@@ -679,6 +679,10 @@ def attention_calculation_stream() -> torch.npu.Stream:
+ 
+ 
+ def adapt_patch(is_global_patch: bool = False):
++    if get_ascend_device_type() == AscendDeviceType.PROB:
++        # Experimental ProB diffusion runs do not use AR scheduling or A2/A3
++        # worker kernels. Keep those patches outside this local profile.
++        return
+     if is_global_patch:
+         from vllm_ascend.patch import platform  # noqa: F401
+     else:

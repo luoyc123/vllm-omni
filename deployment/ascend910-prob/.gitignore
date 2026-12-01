@@ -1,0 +1,11 @@
+src/
+logs/
+runs/
+.venv/
+__pycache__/
+*.pyc
+*.safetensors
+*.pt
+*.mp4
+*.tar.gz
+*.zip

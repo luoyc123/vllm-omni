@@ -1,0 +1,45 @@
+{
+  "purpose": "Local SoC103 compatibility and performance patches; install base environment independently.",
+  "baseline": {
+    "vllm_tag": "v0.32.0",
+    "omni_commit": "5917730a4b02aedb44d374173cdc1b10484ccd52",
+    "ascend_commit": "24487f4f48ee99cf45d86d1c504e645549b8c1ef"
+  },
+  "source_guards": {
+    "src/vllm-omni/tests/diffusion/layers/test_norm.py": "5e3d0fb2df5231cb252e12d414607314bb48449439f0b25f7a91c6fbcbfc7f72",
+    "src/vllm-omni/tests/diffusion/models/minimax_h3/test_minimax_h3_modulation.py": "ed15f3fd169208ec6c30dba661260f283df0920f2c24b0d2bb378f473eb596ba",
+    "src/vllm-omni/tests/diffusion/models/minimax_h3/test_minimax_h3_step_execution.py": "5bf1549611b269c0aed60b2105ed7dc532d75843f9b05f5a67c127b9c88a7dae",
+    "src/vllm-omni/vllm_omni/diffusion/distributed/group_coordinator.py": "17ad274ccc9b819da8c7025ad807743a5125386e6d9307c9740859c120e28e05",
+    "src/vllm-omni/vllm_omni/diffusion/layers/indexed_modulation.py": "c4158d5bf27570b1cf44f8939b043d8f94f261a587f39bb3df04ab87a7f4029b",
+    "src/vllm-omni/vllm_omni/diffusion/layers/norm.py": "e82af8b117acf3927761d5f83da51ad33c18f16edbb347914807cd466e674876",
+    "src/vllm-omni/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py": "e7ec8f93275e06ff52e105cff9e30aadabd2d6293ed9692c7f4dd37b9fe9b7af",
+    "src/vllm-omni/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py": "9f13f9831306a5684348f274f765e5c3f0a9384ba0303af2039c95f29a8b02d8",
+    "src/vllm-omni/vllm_omni/diffusion/worker/diffusion_model_runner.py": "ce7cf937c2385b4ef2a7fb5a13beb6ea7835e28b05ea27de7203362358b0a845",
+    "src/vllm-ascend/pyproject.toml": "51501ebbb6075165d8fdafd0075eda035095545cbf378ad3cafde6d2dda153ac",
+    "src/vllm-ascend/requirements.txt": "470fa75dd6a46cfd868c223e8e5dd298fcf85b29538b2b895b2949cc0dede3db",
+    "src/vllm-ascend/tests/ut/device/test_device_config.py": "711e4925075e2950f2e2e6dd1dd5914c29128be5e5aaadde91aa11baabb88763",
+    "src/vllm-ascend/vllm_ascend/device/hardware.py": "57c37a6a07d0c1ae96eec1e2d33f7669b30dd5e88601018dde578321b0b67b21",
+    "src/vllm-ascend/vllm_ascend/device/hardware_profile.py": "3a9128be60d1ffe3f7b6c3cea747d27707148933ae11f6e1872ea6d8025ebe00",
+    "src/vllm-ascend/vllm_ascend/distributed/device_communicators/npu_communicator.py": "c58ccaca970c6dab19a2fdffceeb30a1a9607c650bd8ba41168aaff6e570afe3",
+    "src/vllm-ascend/vllm_ascend/utils.py": "7981a6bcfe244c8aac1d13ae46c720f3619aead94d61c483ab38a1586719499c",
+    "src/vllm-0.32.0/vllm/model_executor/layers/linear.py": "7a9b90937865fa35d955ffc2017f23d3997bc4fba954e2667870b1b4854a38e0",
+    "patches/omni-working-tree.patch": "ef03294383ba55eda7e7035fa9e08b2c50e2ba56710ac77b4d8802f7bfc90d0d",
+    "patches/ascend-working-tree.patch": "fa5954ed6d537f6f885c9b8758cbe089a4d5ce775996e5ca4dde456e7a95aed3"
+  },
+  "runtime_files": {
+    "compat/prob_attention.py": "a233782a2580925ab656f9d40162af8b93452406bcc7590ca8300a4aac1298ad",
+    "compat/prob_checks.py": "36621a481419b47c6cee0a5d2937a3cb35c4ec48776000c6f1905907dfab8438",
+    "compat/prob_denoise_timing.py": "6e9daea92e1b29fb264f4aa0d74b7fa9e6524b20e4d951ac99d464898a3b35d9",
+    "compat/prob_linear.py": "d251c0589c41d85cabff242e4a4456be9957266e8f9827c8f2fc959d6b3af9a7",
+    "compat/prob_linear_reference.py": "9abc026baab3aa591f9839b1ca901d852e86758cf9a7700854f232fef6894dcf",
+    "compat/prob_t2va_idle_cpu.py": "6694fc152cdd5899f6d31320de12e9db8068f31dd82e7b64cc4b6340ff1c371e",
+    "compat/sitecustomize.py": "507bb7e5e177d4d665c2f3effb6987722f3a64bddd6d5b980016ba22379532c2",
+    "optimizations-768p/prob_stage_release.py": "869597cde0a9eff9b76fe6d21dc773502a5360599ebfe7e09ce955c5b075f888",
+    "optimizations-768p/sitecustomize.py": "a61b0304d0222658de53538ae6e21ef97ec5f623788ca7818958fd9794ae7a9a",
+    "optimizations-768p/start-recorded-single.sh": "4e70332eec494a9fd56f68c19394b1daff58f9d9fcd18ea24696448a7dd87be6",
+    "optimizations-768p/start-stage-release.sh": "9b0d463ccfa784bffe57d882c436cf126db3145b2fbbcc9cd6702131bf177fdd"
+  },
+  "historical_success_job": "video_gen_afaa94c7f4d54c71aecea9fb67de41b3",
+  "runtime_modified_during_repository_slimming": false,
+  "fresh_install_and_inference_verified": false
+}

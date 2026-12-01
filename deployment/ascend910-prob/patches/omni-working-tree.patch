@@ -1,0 +1,368 @@
+diff --git a/tests/diffusion/layers/test_norm.py b/tests/diffusion/layers/test_norm.py
+index 8d71080..ab6f6a1 100644
+--- a/tests/diffusion/layers/test_norm.py
++++ b/tests/diffusion/layers/test_norm.py
+@@ -416,7 +416,8 @@ def test_rmsnorm_non_npu_residual_delegates_to_native(
+     assert captured["residual"] is residual
+ 
+ 
+-def test_rmsnorm_npu_residual_uses_torch_npu_fused_op(monkeypatch: pytest.MonkeyPatch):
++@pytest.mark.parametrize("soc_version", [220, 250, 260])
++def test_rmsnorm_npu_residual_uses_torch_npu_fused_op(monkeypatch: pytest.MonkeyPatch, soc_version: int):
+     """NPU keeps the direct fused AddRMSNorm path instead of IR fallback."""
+     from vllm_omni.diffusion.layers.norm import RMSNorm
+ 
+@@ -436,7 +437,10 @@ def test_rmsnorm_npu_residual_uses_torch_npu_fused_op(monkeypatch: pytest.Monkey
+     monkeypatch.setitem(
+         sys.modules,
+         "torch_npu",
+-        types.SimpleNamespace(npu_add_rms_norm=npu_add_rms_norm),
++        types.SimpleNamespace(
++            npu_add_rms_norm=npu_add_rms_norm,
++            npu=types.SimpleNamespace(get_soc_version=lambda: soc_version),
++        ),
+     )
+     monkeypatch.setattr("vllm_omni.diffusion.layers.norm._is_npu_tensor", lambda _: True)
+     norm = RMSNorm(4, eps=1e-5, dtype=torch.bfloat16)
+@@ -453,6 +457,37 @@ def test_rmsnorm_npu_residual_uses_torch_npu_fused_op(monkeypatch: pytest.Monkey
+     assert captured["epsilon"] == 1e-5
+ 
+ 
++def test_rmsnorm_prob_residual_preserves_native_contract(monkeypatch: pytest.MonkeyPatch):
++    from vllm_omni.diffusion.layers.norm import RMSNorm
++
++    def forbidden_fused_call(*args, **kwargs):
++        pytest.fail("ProB must not call unsupported AddRmsNorm")
++
++    monkeypatch.setitem(
++        sys.modules,
++        "torch_npu",
++        types.SimpleNamespace(
++            npu_add_rms_norm=forbidden_fused_call,
++            npu=types.SimpleNamespace(get_soc_version=lambda: 103),
++        ),
++    )
++    monkeypatch.setattr("vllm_omni.diffusion.layers.norm._is_npu_tensor", lambda _: True)
++    norm = RMSNorm(4, eps=1e-6, dtype=torch.bfloat16)
++    x = torch.tensor([[1.0, -2.0, 3.0, -4.0]], dtype=torch.bfloat16)
++    residual = torch.tensor([[0.00390625, 0.0078125, -0.0078125, 0.015625]], dtype=torch.bfloat16)
++    saved_x, saved_residual = x.clone(), residual.clone()
++    updated = x + residual
++    values = updated.float()
++    expected = (norm.weight.float() * values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)).to(x.dtype)
++
++    output, actual_residual = norm.forward_npu(x, residual)
++
++    torch.testing.assert_close(output, expected, rtol=0, atol=0)
++    torch.testing.assert_close(actual_residual, updated, rtol=0, atol=0)
++    torch.testing.assert_close(x, saved_x, rtol=0, atol=0)
++    torch.testing.assert_close(residual, saved_residual, rtol=0, atol=0)
++
++
+ # ── RMSNorm compile-path regression tests ──
+ 
+ 
+diff --git a/tests/diffusion/models/minimax_h3/test_minimax_h3_modulation.py b/tests/diffusion/models/minimax_h3/test_minimax_h3_modulation.py
+index 9e259eb..4426b30 100644
+--- a/tests/diffusion/models/minimax_h3/test_minimax_h3_modulation.py
++++ b/tests/diffusion/models/minimax_h3/test_minimax_h3_modulation.py
+@@ -6,6 +6,7 @@ import torch
+ from vllm.triton_utils import HAS_TRITON
+ 
+ from tests.helpers.mark import hardware_marks, hardware_test
++from vllm_omni.diffusion.layers import indexed_modulation
+ from vllm_omni.diffusion.layers.indexed_modulation import (
+     _MAX_1D_GRID_SIZE,
+     _iter_row_chunks,
+@@ -20,6 +21,43 @@ from vllm_omni.platforms import current_omni_platform
+ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
+ 
+ 
++@pytest.mark.cpu
++@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
++@pytest.mark.parametrize("rows", [0, 1, 17])
++def test_prob_chunked_modulation_preserves_math(monkeypatch, dtype, rows):
++    monkeypatch.setattr(indexed_modulation, "_use_prob_native", lambda x: True)
++    monkeypatch.setattr(indexed_modulation, "_PROB_MODULATION_CHUNK_ROWS", 8)
++    torch.manual_seed(1101)
++    # Strided inputs exercise chunk views and a short final chunk.
++    x, branch = [torch.randn(rows, 128).to(dtype)[:, ::2] for _ in range(2)]
++    weight = torch.randn(64).to(dtype)
++    shift, scale, gate = [torch.randn(4, 64).to(dtype) for _ in range(3)]
++    indices = torch.arange(rows) % 4
++    si, sc, ga = [value.index_select(0, indices).float() for value in (shift, scale, gate)]
++    eps = 1e-6
++
++    def reference_norm(values):
++        values = values.float()
++        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + eps)
++        normalized = normalized * weight.float()
++        return (normalized * (1.0 + sc) + si).to(dtype)
++
++    expected_residual = (x.float() + ga * branch.float()).to(dtype)
++    actual_residual, actual_modulated = indexed_gate_rms_norm_scale_shift(
++        x, gate, branch, weight, shift, scale, indices, eps
++    )
++    updated = x.clone()
++    assert indexed_scale_shift_(updated, shift, scale, indices) is updated
++    for actual, expected in (
++        (updated, (x.float() * (1.0 + sc) + si).to(dtype)),
++        (indexed_gate(x, gate, branch, indices), expected_residual),
++        (rms_norm_indexed_scale_shift(x, weight, shift, scale, indices, eps), reference_norm(x)),
++        (actual_residual, expected_residual),
++        (actual_modulated, reference_norm(expected_residual)),
++    ):
++        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
++
++
+ @pytest.mark.cpu
+ @pytest.mark.parametrize(
+     ("rows", "expected"),
+diff --git a/tests/diffusion/models/minimax_h3/test_minimax_h3_step_execution.py b/tests/diffusion/models/minimax_h3/test_minimax_h3_step_execution.py
+index f592250..ae85369 100644
+--- a/tests/diffusion/models/minimax_h3/test_minimax_h3_step_execution.py
++++ b/tests/diffusion/models/minimax_h3/test_minimax_h3_step_execution.py
+@@ -88,6 +88,44 @@ def _make_branch(*, text_len: int, latent_t: int, latent_h: int, latent_w: int,
+     return branch, video_rows, audio_rows
+ 
+ 
++@pytest.mark.parametrize("with_conditions", [False, True])
++@pytest.mark.parametrize("with_target_timesteps", [False, True])
++def test_fill_timesteps_skips_empty_condition_writes(monkeypatch, with_conditions, with_target_timesteps):
++    branch, _, _ = _make_branch(text_len=3, latent_t=2, latent_h=4, latent_w=6, audio_t=3, seed=5)
++    if with_conditions:
++        branch.update_mask_dev[0] = False
++        branch.audio_update_mask_dev[0] = False
++    timesteps = torch.empty(branch.seq_len)
++    original_setitem = torch.Tensor.__setitem__
++
++    def check_nonempty_write(tensor, index, value):
++        if tensor is timesteps and isinstance(index, torch.Tensor):
++            assert index.numel() > 0, "empty condition write reaches IndexPutV2"
++        return original_setitem(tensor, index, value)
++
++    monkeypatch.setattr(torch.Tensor, "__setitem__", check_nonempty_write)
++    video_target = branch.img_pos_dev[branch.update_mask_dev]
++    audio_target = branch.audio_pos_dev[branch.audio_update_mask_dev]
++    video_values = torch.linspace(0.1, 0.3, video_target.numel()) if with_target_timesteps else None
++    audio_values = torch.linspace(0.4, 0.6, audio_target.numel()) if with_target_timesteps else None
++    branch.fill_timesteps(
++        timesteps,
++        t_video=0.25,
++        t_audio=0.5,
++        imgvid_cond_timestep=0.999,
++        audio_ref_cond_timestep=1.0,
++        video_target_timesteps=video_values,
++        audio_target_timesteps=audio_values,
++    )
++    expected = torch.full_like(timesteps, 0.25)
++    expected[video_target] = video_values if video_values is not None else 0.25
++    expected[audio_target] = audio_values if audio_values is not None else 0.5
++    if with_conditions:
++        expected[branch.img_pos_dev[0]] = 0.999
++        expected[branch.audio_pos_dev[0]] = 1.0
++    torch.testing.assert_close(timesteps, expected, rtol=0, atol=0)
++
++
+ def _sigmas(num_steps: int, shift: float) -> list[float]:
+     from vllm_omni.diffusion.models.minimax_h3.time_request import minimax_h3_time_shift_sigmas
+ 
+diff --git a/vllm_omni/diffusion/distributed/group_coordinator.py b/vllm_omni/diffusion/distributed/group_coordinator.py
+index 5543577..3a3c3e2 100644
+--- a/vllm_omni/diffusion/distributed/group_coordinator.py
++++ b/vllm_omni/diffusion/distributed/group_coordinator.py
+@@ -194,6 +194,17 @@ class GroupCoordinator:
+         # Bypass the function if we are using only 1 GPU.
+         if self.world_size == 1:
+             return input_
++        elif (
++            input_.device.type == "npu"
++            and input_.dtype == torch.bfloat16
++            and torch.npu.get_soc_version() == 103
++            and op == torch.distributed.ReduceOp.SUM
++        ):
++            # Original Ascend910 HCCL cannot reduce BF16. Preserve the
++            # in-place contract used by H3's TP encoder via FP32 reduction.
++            reduced = input_.float()
++            torch.distributed.all_reduce(reduced, op=op, group=self.device_group)
++            input_.copy_(reduced)
+         else:
+             torch.distributed.all_reduce(input_, op=op, group=self.device_group)
+         return input_
+diff --git a/vllm_omni/diffusion/layers/indexed_modulation.py b/vllm_omni/diffusion/layers/indexed_modulation.py
+index 9fd402d..f4678f2 100644
+--- a/vllm_omni/diffusion/layers/indexed_modulation.py
++++ b/vllm_omni/diffusion/layers/indexed_modulation.py
+@@ -9,6 +9,34 @@ from vllm.triton_utils import tl, triton
+ 
+ # Ascend CANN limits the launch coreDim to uint16.
+ _MAX_1D_GRID_SIZE = 65535
++# Bound FP32 temporaries while preserving each row's full hidden reduction.
++_PROB_MODULATION_CHUNK_ROWS = 512
++
++
++def _use_prob_native(x: torch.Tensor) -> bool:
++    # The original 910 profile has no enabled Triton implementation.
++    return x.device.type == "npu" and torch.npu.get_soc_version() == 103
++
++
++def _native_rms_affine_chunk(x, weight, shift, scale, indices, eps):
++    values = x.float()
++    normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + eps)
++    normalized = normalized * weight.float()
++    return (normalized * (1.0 + scale.index_select(0, indices).float()) + shift.index_select(0, indices).float()).to(
++        x.dtype
++    )
++
++
++def _prob_row_slices(rows: int):
++    for start in range(0, rows, _PROB_MODULATION_CHUNK_ROWS):
++        yield slice(start, min(start + _PROB_MODULATION_CHUNK_ROWS, rows))
++
++
++def _native_rms_affine(x, weight, shift, scale, indices, eps):
++    output = torch.empty_like(x)
++    for rows in _prob_row_slices(x.shape[0]):
++        output[rows].copy_(_native_rms_affine_chunk(x[rows], weight, shift, scale, indices[rows], eps))
++    return output
+ 
+ 
+ def _iter_row_chunks(rows: int):
+@@ -180,6 +208,12 @@ def indexed_scale_shift_(
+     indices: torch.Tensor,
+ ) -> torch.Tensor:
+     """Apply indexed scale/shift in-place to a disposable contiguous input."""
++    if _use_prob_native(x):
++        for rows in _prob_row_slices(x.shape[0]):
++            selected = indices[rows]
++            values = x[rows].float() * (1.0 + scale.index_select(0, selected).float())
++            x[rows].copy_((values + shift.index_select(0, selected).float()).to(x.dtype))
++        return x
+     if x.is_cpu:
+         x.copy_((x * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(x.dtype))
+         return x
+@@ -213,6 +247,12 @@ def indexed_gate(
+     indices: torch.Tensor,
+ ) -> torch.Tensor:
+     """Return ``x + gate[indices] * other`` without indexed temporaries."""
++    if _use_prob_native(x):
++        output = torch.empty_like(x)
++        for rows in _prob_row_slices(x.shape[0]):
++            values = x[rows].float() + gate.index_select(0, indices[rows]).float() * other[rows].float()
++            output[rows].copy_(values.to(x.dtype))
++        return output
+     if x.is_cpu:
+         return (x + gate.index_select(0, indices) * other).to(x.dtype)
+     output = torch.empty_like(x)
+@@ -249,6 +289,8 @@ def rms_norm_indexed_scale_shift(
+     eps: float,
+ ) -> torch.Tensor:
+     """Fuse RMSNorm with an indexed affine transform."""
++    if _use_prob_native(x):
++        return _native_rms_affine(x, weight, shift, scale, indices, eps)
+     if x.is_cpu:
+         input_dtype = x.dtype
+         normalized = x.float()
+@@ -292,6 +334,16 @@ def indexed_gate_rms_norm_scale_shift(
+     eps: float,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Fuse gated residual, the following RMSNorm, and AdaLN affine."""
++    if _use_prob_native(residual):
++        residual_out = torch.empty_like(residual)
++        modulated_out = torch.empty_like(residual)
++        for rows in _prob_row_slices(residual.shape[0]):
++            selected = indices[rows]
++            values = residual[rows].float() + gate.index_select(0, selected).float() * branch[rows].float()
++            updated = values.to(residual.dtype)
++            residual_out[rows].copy_(updated)
++            modulated_out[rows].copy_(_native_rms_affine_chunk(updated, weight, shift, scale, selected, eps))
++        return residual_out, modulated_out
+     if residual.is_cpu:
+         input_dtype = residual.dtype
+         residual_out = (residual + gate.index_select(0, indices) * branch).to(input_dtype)
+diff --git a/vllm_omni/diffusion/layers/norm.py b/vllm_omni/diffusion/layers/norm.py
+index dbab64d..9d46013 100644
+--- a/vllm_omni/diffusion/layers/norm.py
++++ b/vllm_omni/diffusion/layers/norm.py
+@@ -135,6 +135,11 @@ class RMSNorm(CustomOp):
+         import torch_npu
+ 
+         if residual is not None:
++            # Ascend910ProB (runtime SoC 103) lacks the residual RMSNorm
++            # kernel. Preserve the native residual/dtype contract on this
++            # device; ordinary RMSNorm and other NPUs retain their fused path.
++            if torch_npu.npu.get_soc_version() == 103:
++                return self.forward_native(x, residual)
+             output, _, updated_residual = torch_npu.npu_add_rms_norm(
+                 x,
+                 residual,
+diff --git a/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py b/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py
+index c4c452b..edde516 100644
+--- a/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py
++++ b/vllm_omni/diffusion/models/minimax_h3/denoise_loop.py
+@@ -262,7 +262,11 @@ class MiniMaxH3DenoiseBranch:
+                         f"{name} rows {target_timesteps.shape[0]} != target rows {target_positions.shape[0]}"
+                     )
+                 timesteps[target_positions] = target_timesteps
+-            timesteps[positions[~update_mask]] = condition_timestep
++            condition_positions = positions[~update_mask]
++            # T2VA has no conditioning rows. An empty advanced-index write
++            # can launch an invalid IndexPutV2 AICPU task on Ascend910ProB.
++            if condition_positions.numel():
++                timesteps[condition_positions] = condition_timestep
+ 
+ 
+ def minimax_h3_prepare_denoise_rows(
+diff --git a/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py b/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+index f81c9f8..c6d961a 100644
+--- a/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
++++ b/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
+@@ -1718,21 +1718,15 @@ class MiniMaxH3DiTModel(nn.Module):
+             device=device,
+             dtype=_BF16_DTYPE,
+         )
+-        embeddings.index_add_(
+-            0,
+-            text_local_pos,
+-            text_embed.to(_BF16_DTYPE)[: text_local_pos.shape[0]],
+-        )
+-        embeddings.index_add_(
+-            0,
+-            img_local_pos,
+-            video_embed.to(_BF16_DTYPE)[: img_local_pos.shape[0]],
+-        )
+-        embeddings.index_add_(
+-            0,
+-            audio_local_pos,
+-            audio_embed.to(_BF16_DTYPE)[: audio_local_pos.shape[0]],
+-        )
++        # CANN 9.1's ProB InplaceIndexAdd rejects an empty index tensor.
++        # Empty modality spans are valid in packed T2VA requests.
++        for positions, values in (
++            (text_local_pos, text_embed),
++            (img_local_pos, video_embed),
++            (audio_local_pos, audio_embed),
++        ):
++            if positions.numel() > 0:
++                embeddings.index_add_(0, positions, values.to(_BF16_DTYPE)[: positions.shape[0]])
+ 
+         t_emb = self.time_embedder(unique_timesteps)
+         return embeddings, t_emb
+diff --git a/vllm_omni/diffusion/worker/diffusion_model_runner.py b/vllm_omni/diffusion/worker/diffusion_model_runner.py
+index a6fed9b..b1d6cda 100644
+--- a/vllm_omni/diffusion/worker/diffusion_model_runner.py
++++ b/vllm_omni/diffusion/worker/diffusion_model_runner.py
+@@ -898,6 +898,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
+                             [req.request_id for req in reqs],
+                         )
+                         outputs = [DiffusionOutput(aborted=True, abort_message=str(exc)) for _ in reqs]
++                    except Exception:
++                        # Local ProB diagnosis: retain the original allocation
++                        # stack before the transport reduces it to an error string.
++                        import traceback
++
++                        traceback.print_exc()
++                        raise
+                 with record_function("prepare_output_for_transport"):
+                     outputs = [
+                         self._prepare_output_for_transport(output, req.sampling_params)
