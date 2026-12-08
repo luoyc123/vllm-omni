@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Overlap MiniMax-H3's three strict Ulysses All-to-All submissions."""
 
-from __future__ import annotations
-
 from typing import Any
 
 import torch
@@ -22,7 +20,8 @@ def eligible(inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor], group: Any
     """Check every constraint before submitting the first collective."""
     query, key, value = inputs
     return (
-        not torch.is_grad_enabled()
+        not _failed_exchanges
+        and not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
         and dist.get_world_size(group) == 4
         and query.ndim == key.ndim == value.ndim == 4
@@ -50,31 +49,31 @@ def exchange(
     # Hold original inputs, packed sends, receives and Work objects through
     # every wait. Never retry with the synchronous path after a partial launch.
     owner: list[Any] = [inputs]
-    exchanges: list[tuple[torch.Tensor, torch.Tensor]] = []
-    works: list[Any] = []
     launched = False
     try:
         for tensor in inputs:
             send = tensor.reshape(batch, local_seq, world_size, heads // world_size, width)
             send = send.transpose(0, 2).contiguous()
             receive = torch.empty_like(send)
-            exchanges.append((send, receive))
-            owner.append(exchanges[-1])
+            owner.append((send, receive))
             launched = True
             work = dist.all_to_all_single(receive, send, group=group, async_op=True)
             if work is None:
                 raise RuntimeError("Asynchronous QKV All-to-All returned no Work handle")
             owner.append(work)
-            works.append(work)
-        for work in works:
-            if work.wait() is False:
+        for item in owner:
+            if hasattr(item, "wait") and item.wait() is False:
                 raise RuntimeError("Asynchronous QKV All-to-All did not complete")
         outputs = []
-        for _, receive in exchanges:
-            output = receive.reshape(world_size * local_seq, batch, heads // world_size, width)
-            outputs.append(
-                output.transpose(0, 1).contiguous().reshape(batch, world_size * local_seq, heads // world_size, width)
-            )
+        for item in owner:
+            if isinstance(item, tuple) and len(item) == 2:
+                receive = item[1]
+                output = receive.reshape(world_size * local_seq, batch, heads // world_size, width)
+                outputs.append(
+                    output.transpose(0, 1)
+                    .contiguous()
+                    .reshape(batch, world_size * local_seq, heads // world_size, width)
+                )
         return outputs[0], outputs[1], outputs[2]
     except BaseException:
         if launched:
