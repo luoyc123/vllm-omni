@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
@@ -28,6 +29,7 @@ from vllm_omni.diffusion.forward_context import (
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
+_H3_ASYNC_QKV = os.environ.get("VLLM_OMNI_H3_ASYNC_QKV", "0") == "1"
 
 # When advanced_uaa pads Q by the GQA ratio, MQA/very-uneven-GQA shapes can
 # inflate the query-head count substantially (worst case: MQA @ U=N pads Q from
@@ -308,6 +310,10 @@ class UlyssesParallelAttention:
                 K/V gather; attaching them earlier would replicate the joint
                 K/V once per AllGather rank.
         """
+        if _H3_ASYNC_QKV:
+            from vllm_omni.diffusion.distributed.h3_async_qkv import raise_if_failed
+
+            raise_if_failed()
         mode = get_ulysses_mode(default="strict")
         if self._ulysses_a2a_permute:
             from vllm_omni.diffusion.distributed.a2a_permute import validate_a2a_permute_config
@@ -580,6 +586,31 @@ class UlyssesParallelAttention:
                 )
                 if self._use_sync:
                     current_omni_platform.synchronize()
+            elif (
+                _H3_ASYNC_QKV
+                and self._scatter_idx == 2
+                and self._gather_idx == 1
+                and not self._use_sync
+                and self._sp_group.ring_world_size == 1
+                and not is_joint
+                and gate_compress is None
+            ):
+                from vllm_omni.diffusion.distributed.h3_async_qkv import eligible, exchange, raise_if_failed
+
+                raise_if_failed()
+                inputs = (query, key, value)
+                if eligible(inputs, self._ulysses_pg):
+                    query, key, value = exchange(self._ulysses_pg, inputs)
+                else:
+                    query = SeqAllToAll4D.apply(
+                        self._ulysses_pg, query, self._scatter_idx, self._gather_idx, self._use_sync
+                    )
+                    key = SeqAllToAll4D.apply(
+                        self._ulysses_pg, key, self._scatter_idx, self._gather_idx, self._use_sync
+                    )
+                    value = SeqAllToAll4D.apply(
+                        self._ulysses_pg, value, self._scatter_idx, self._gather_idx, self._use_sync
+                    )
             elif (
                 self._packed_qkv
                 and self._scatter_idx == 2

@@ -30,6 +30,13 @@ The async diffusion output feature moves the D2H (Device→Host) copy and SHM pa
 
 ## Architecture
 
+On the POSIX shared-memory result path, `H3_SHM_RECV_ZERO_COPY=1` optionally
+borrows the receiver mapping through a NumPy base owner. Tensor views retain
+that owner until the last consumer releases them. The sender still copies
+the payload into shared memory; the option removes only the receiver-side
+materialization copy. Metadata is checked against the mapped size before
+exposing the view, and the shared-memory name is unlinked after mapping.
+
 ### Execution Timeline
 
 ```

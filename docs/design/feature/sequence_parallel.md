@@ -46,6 +46,17 @@ from vllm_omni.diffusion.distributed.sp_sharding import sp_shard, sp_gather
 | `sp_shard()` | Manual tensor sharding | Splits tensor across SP workers |
 | `sp_gather()` | Manual tensor gathering | Gathers sharded tensors from all workers |
 
+### MiniMax-H3 asynchronous QKV submission
+
+For strict MiniMax-H3 four-rank BF16 NPU inputs,
+`VLLM_OMNI_H3_ASYNC_QKV=1` optionally submits the three ordinary Q/K/V
+All-to-All operations in the same wire order, then waits for all three before
+constructing their outputs. It requires batch one, 56 heads of width 128,
+ring degree one, no joint/gated attention and eager inference. Unsupported
+inputs take the ordinary path before any collective is submitted. A failed
+async collective poisons that worker instead of retrying a potentially
+partial exchange. The default remains the ordinary Ulysses schedule.
+
 ### NPU symmetric-memory Ulysses
 
 On NPU, `--ulysses-a2a-backend copy_engine` uses Python and Triton-Ascend to read peer

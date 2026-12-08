@@ -1285,6 +1285,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._host_weight_lease: HostWeightLease | None = None
         self._host_registration: HostRegistration | None = None
         self._mmap_transforms_by_tensor_id: dict[int, Any] = {}
+        self._exact_adaln_controller: Any | None = None
         self._poisoned_reason: str | None = None
 
     def load_resident_layers(self) -> None:
@@ -2005,6 +2006,11 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 )
             logger.info("DLO is using host tensors materialized by the ordinary loader")
 
+        if os.environ.get("H3_EXACT_ADALN_PRECOMPUTE", "0") == "1":
+            from vllm_omni.diffusion.models.minimax_h3.exact_adaln_precompute import install_exact_adaln_candidate
+
+            self._exact_adaln_controller = install_exact_adaln_candidate(pipeline, self)
+
         # Apply each selected encoder transfer while keeping explicit VAEs and
         # unselected components resident.
         prepare_pipeline_components(
@@ -2180,6 +2186,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             or self._staged_components
             or self._resident_layer_group is not None
             or self._residency_pipeline_ref is not None
+            or self._exact_adaln_controller is not None
         )
         if (
             not self.enabled
@@ -2253,6 +2260,14 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 [("restoring resident DLO blocks", self._resident_layer_group.restore_to_cpu)]
             )
 
+        exact_adaln_error = None
+        if self._exact_adaln_controller is not None and sync_error is None:
+            exact_adaln_error = run_cleanup_steps(
+                [("restoring exact AdaLN modules", self._exact_adaln_controller.uninstall)]
+            )
+            if exact_adaln_error is None:
+                self._exact_adaln_controller = None
+
         lifecycle_error = next(
             (
                 error
@@ -2263,6 +2278,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     removal_error,
                     encoder_error,
                     resident_error,
+                    exact_adaln_error,
                 )
                 if error is not None
             ),

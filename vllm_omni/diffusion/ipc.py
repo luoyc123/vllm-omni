@@ -11,7 +11,9 @@ serialised through the queue.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
+from math import prod
 from typing import Any, TypeGuard
 
 import numpy as np
@@ -33,6 +35,7 @@ from vllm_omni.diffusion.media import (
 )
 
 _SHM_TENSOR_THRESHOLD = 1_000_000  # 1 MB
+_H3_SHM_RECV_ZERO_COPY = os.environ.get("H3_SHM_RECV_ZERO_COPY", "0") == "1"
 DIFFUSION_RPC_RESULT_ENVELOPE = "diffusion_rpc_result"
 _DIFFUSION_MEDIA_WIRE_TYPE = "diffusion_media_v1"
 logger = init_logger(__name__)
@@ -105,23 +108,36 @@ def _array_from_shm(handle: dict[str, Any]) -> np.ndarray:
     from multiprocessing import shared_memory
 
     shm = shared_memory.SharedMemory(name=handle["name"])
-    array = np.ndarray(
-        handle["shape"],
-        dtype=np.dtype(handle["numpy_dtype"]),
-        buffer=shm.buf[: handle["nbytes"]],
-    )
-    if handle.get("borrow_on_unpack"):
-        # A base owner survives np.asarray(), slicing, and torch.from_numpy().
-        # An ndarray subclass attribute does not survive np.asarray().
-        borrowed = np.asarray(_SharedMemoryLease(shm, array))
-        shm.unlink()
-        return borrowed
+    array = None
+    borrowed = None
+    retained = False
     try:
+        shape = tuple(handle["shape"])
+        dtype = np.dtype(handle["numpy_dtype"])
+        nbytes = int(handle["nbytes"])
+        if (
+            not shape
+            or any(type(dim) is not int or dim < 0 for dim in shape)
+            or dtype.hasobject
+            or nbytes <= 0
+            or prod(shape) * dtype.itemsize != nbytes
+            or nbytes > shm.size
+        ):
+            raise ValueError("Invalid shared-memory payload metadata")
+        array = np.ndarray(shape, dtype=dtype, buffer=shm.buf[:nbytes])
+        if handle.get("borrow_on_unpack") or _H3_SHM_RECV_ZERO_COPY:
+            # NumPy and torch retain the lease through their base chain.
+            borrowed = np.asarray(_SharedMemoryLease(shm, array))
+            shm.unlink()
+            retained = True
+            return borrowed
         return array.copy()
     finally:
-        del array
-        shm.close()
-        shm.unlink()
+        if not retained:
+            borrowed = None
+            array = None
+            shm.close()
+            shm.unlink()
 
 
 def _cuda_registered_shm_copy(tensor: torch.Tensor, d2h_stream: torch.Stream) -> dict[str, Any]:

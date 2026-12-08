@@ -868,6 +868,11 @@ class MiniMaxH3Pipeline(
         lora_path: str | Path,
         dtype: torch.dtype,
     ) -> tuple[LoRAModel, PEFTHelper] | None:
+        if any(
+            hasattr(getattr(self, name, None), "_exact_adaln_precompute")
+            for name in ("transformer", "transformers_ref")
+        ):
+            raise OmniClientError("Exact AdaLN preparation does not support dynamic adapters")
         # A cache eviction may be followed by a different adapter reusing the
         # same client-supplied ID. Every real load replaces the classification.
         self._clear_adaln_caches()
@@ -1911,6 +1916,11 @@ class MiniMaxH3Pipeline(
                 cache.clear()
 
     def _prepare_adaln_adapter(self, sampling: OmniDiffusionSamplingParams) -> None:
+        if filter_active_lora_adapters(sampling.lora_request, sampling.lora_scale) and any(
+            hasattr(getattr(self, name, None), "_exact_adaln_precompute")
+            for name in ("transformer", "transformers_ref")
+        ):
+            raise OmniClientError("Exact AdaLN preparation requires base weights")
         identity = tuple(
             (request.lora_int_id, request.lora_path, scale)
             for request, scale in filter_active_lora_adapters(sampling.lora_request, sampling.lora_scale)
@@ -2921,7 +2931,25 @@ class MiniMaxH3Pipeline(
         cache_runtime = getattr(self, "_cache_dit_runtime", None)
         if cache_runtime is not None:
             cache_runtime.refresh(len(inputs["sigmas_video"]) - 1)
-        with self._resident_dit_layers_on_device(enabled=transformer is self.transformer):
+        exact_adaln = getattr(transformer, "_exact_adaln_precompute", None)
+        if exact_adaln is not None and (inputs.get("base_branch") is not None or inputs.get("keep_steps") is not None):
+            raise ValueError("Exact H3 AdaLN preparation supports the native 50-step T2VA path only")
+        exact_context = (
+            nullcontext()
+            if exact_adaln is None
+            else exact_adaln.request(
+                task=task,
+                positive=branch,
+                sigmas_video=inputs["sigmas_video"],
+                sigmas_audio=inputs["sigmas_audio"],
+                device=self.device,
+                video_edit=inputs["video_edit"],
+                audio_edit=inputs["audio_edit"],
+                imgvid_cond_timestep=MINIMAX_H3_IMGVID_COND_TIMESTEP,
+                audio_ref_cond_timestep=MINIMAX_H3_AUDIO_REF_COND_TIMESTEP,
+            )
+        )
+        with self._resident_dit_layers_on_device(enabled=transformer is self.transformer), exact_context:
             with self.progress_bar(total=len(inputs["sigmas_video"]) - 1) as progress:
                 video_rows, audio_rows = minimax_h3_denoise_loop(
                     sampler=inputs["sampler"],
