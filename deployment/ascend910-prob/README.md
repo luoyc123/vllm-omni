@@ -1,8 +1,16 @@
 # MiniMax-H3：Ascend910ProB 部署、适配与使用说明
 
+**当前版本：v0.5，融合 Attention 内核优化及累积转换优化已接入根 `compat/`，新增路径默认关闭。** 显式执行 `scripts/start-v05-single.sh` 启用四项 Attention 改进、v0.4 转换/布局/外围融合，以及 Linear 输入展开和检查标志批量归约。原安装流程、历史标签和运行时回退保留。[版本演进](docs/VERSION_HISTORY.md) · [v0.5 说明与验收](https://github.com/graden11/-/blob/f0530b34376acf07e99072d1f8243f0acc52330e/docs/optimizations/attention-kernel-20261205/README.md) · [新请求及缓存完整对照](https://github.com/graden11/-/blob/f0530b34376acf07e99072d1f8243f0acc52330e/docs/optimizations/attention-kernel-20261205/REQUEST_CACHE_MATRIX_20261206.md) · [v0.4 转换与布局](https://github.com/graden11/-/blob/f0530b34376acf07e99072d1f8243f0acc52330e/docs/optimizations/conversion-layout-20261204/README.md) · [v0.3 融合 Attention](https://github.com/graden11/-/blob/f0530b34376acf07e99072d1f8243f0acc52330e/docs/optimizations/native-attention-20261203/README.md)。
+
+同一最终版本的768P、8卡、8步实测：已有对应磁盘缓存的木船、狐狸和火车请求分别约 **15分30秒、16分07秒、15分50秒**；陌生45-token火车请求首次 **21分04秒**。这些是服务端单次请求、不含约6分钟启动的实测记录，不是任意提示词的固定耗时承诺。每条请求重新启动服务，保留磁盘缓存；新规格首次准备尚未消除，解码前权重卸载仍保留。
+
 ## 1. 项目介绍与适用范围
 
-本部署包位于 `luoyc123/vllm-omni` 的 `910A_opt` 分支下的 `deployment/ascend910-prob/`。框架补丁保留为独立文件，安装时应用到指定的历史提交；本目录未修改分支根目录的框架实现。分支名称使用 910A，实际验证硬件名称为 Ascend910ProB、SoC103。
+本次以草稿PR提交完整部署快照，供审阅和复现；源代码身份与硬件验证不等于目标仓库合并规范已经全部通过。
+现有发布文件尚缺目标仓库要求的SPDX头，独立兼容层仍有`re`导入、格式和静态检查差异，原补丁上下文触发空白检查。
+没有修改目标仓库的检查配置或扩大allowlist来绕过这些问题；具体已运行检查和未运行项见PR说明。
+
+本部署包位于 `luoyc123/vllm-omni` 的 `910A_opt` 目标分支下的 `deployment/ascend910-prob/`；当前 PR 尚未合并时，按第5.6节从贡献分支获取。本目录同步已发布的 [v0.5](https://github.com/graden11/-/releases/tag/h3-prob-v0.5-attention-kernel)，源码来源固定为 `graden11/-@f0530b34376acf07e99072d1f8243f0acc52330e`。框架代码仍在安装时从第5.9节指定提交获取；不要把本 PR 的仓库根目录当作已验证框架版本安装。
 
 本仓库提供 **8×Ascend910ProB、运行时 SoC103、aarch64** 上运行 MiniMax-H3 FL2VA 纯文字生成音视频（T2VA）的部署补丁、兼容代码和启动脚本。910B/A2 方案仅作参考；本适配使用独立的 ProB 硬件识别与兼容路径。
 
@@ -23,7 +31,19 @@
 - [8. 测试验证情况](#8-测试验证情况)
 - [9. 已知限制与常见问题](#9-已知限制与常见问题)
 
-首次部署按第 5 节顺序执行，再使用第 6.2 节已实测的诊断启动方式。第 3、4 节解释文件职责、加载方式和可选功能，不要求通过删除文件来关闭功能。
+首次部署按第5节安装，再按第6.2节启动最新累积优化版本、第6.3节确认健康状态、第7节提交并校验一条请求、第6.5节停服。第8节分别说明历史安装、完整生成与包内回归的验证范围。需要历史基础配置的诊断入口时见第6.4节；不要在最新启动流程中混用旧启动器。
+
+### 1.1 已接入的累积优化
+
+| 阶段 | 内容 | 已验证的收益范围 |
+| --- | --- | --- |
+| v0.2 | FP32→BF16整数RNE直接写回及GIL安全队列 | 输出写回；保留缩放、检查及模型BF16接口 |
+| v0.3 | 独立C100分块QK、前缀mask、在线Softmax及PV融合 | 同机真实层Attention约2.196→1.607秒；不包含投影、通信和VAE |
+| v0.4 | 有限值位检查、三段外围融合、Norm输入展开、Linear输出及MLP/QK布局、最终Norm行分块 | 转换/布局真实TP8单层3016.657→2765.670毫秒；不同阶段收益不可相加 |
+| v0.5 | 精确行max、检查常量复用和冗余重置消除、精确半字广播、八行广播；累积启用Linear输入展开及标志批量归约 | 行max单卡完整Attention1598.211→580.447毫秒，后续两轮各降低约3.6%；最终约535毫秒 |
+
+以上局部数字来自各自配对实验，不是同一测试范围，也不能换算为整单固定收益。
+同版本完整请求对照及新规格首次成本见第8.1节；历史阶段用来源仓库的不可覆盖标签保存。
 
 ## 2. 环境与组件版本
 
@@ -53,13 +73,44 @@
 ```text
 .
 ├── compat/
+│   ├── bf16_expand/
+│   ├── bf16_finite/
+│   ├── bf16_io/
+│   ├── modulation_fusion/
+│   ├── native_attention/
+│   │   ├── __init__.py
+│   │   ├── build_native.py
+│   │   ├── build_rowmax.py
+│   │   ├── build_optimized.py
+│   │   ├── native_operator.py
+│   │   ├── optimized_operator.py
+│   │   └── queued_native.cpp
+│   ├── bf16_direct_store/
+│   │   ├── __init__.py
+│   │   ├── build_store.py
+│   │   ├── direct_store.py
+│   │   ├── queued_store.cpp
+│   │   └── queued_store.py
 │   ├── prob_attention.py
 │   ├── prob_checks.py
+│   ├── prob_direct_output.py
+│   ├── prob_bf16_checks.py
 │   ├── prob_denoise_timing.py
+│   ├── prob_final_norm.py
+│   ├── prob_layout_io.py
+│   ├── prob_layout_paths.py
 │   ├── prob_linear.py
 │   ├── prob_linear_reference.py
+│   ├── prob_native_attention.py
+│   ├── prob_modulation.py
+│   ├── prob_modulation_fusion.py
+│   ├── prob_operator_ab.py
+│   ├── prob_weight_metadata.py
 │   ├── prob_t2va_idle_cpu.py
 │   └── sitecustomize.py
+├── docs/
+│   ├── VERSION_HISTORY.md
+│   └── VALIDATION.md
 ├── optimizations-768p/
 │   ├── prob_stage_release.py
 │   ├── sitecustomize.py
@@ -70,7 +121,26 @@
 │   └── omni-working-tree.patch
 ├── scripts/
 │   ├── benchmark_baseline_tp8.py
+│   ├── enable-v04.sh
+│   ├── enable-v05.sh
+│   ├── start-v05-single.sh
 │   └── smoke_request.py
+├── tests/
+│   ├── check_bf16_direct_store.py
+│   ├── check_bf16_tp8.py
+│   ├── check_native_attention.py
+│   ├── check_attention_v05.py
+│   ├── check_native_tp8.py
+│   ├── native_helpers.py
+│   ├── validate_batch_flags.py
+│   ├── validate_chain.py
+│   ├── validate_final_norm.py
+│   ├── validate_gate.py
+│   ├── validate_integration.py
+│   ├── validate_io.py
+│   ├── validate_linear_input.py
+│   ├── validate_paths.py
+│   └── probe_queue_lifecycle.py
 ├── .gitignore
 ├── env.sh
 ├── MANIFEST.json
@@ -86,8 +156,16 @@
 
 | 文件 | 解读 |
 | --- | --- |
-| `prob_attention.py` | Attention 适配主体。SoC103 上使用分块计算，Query 每块 128；开启 FP16 后，对 Q/K/V 做二次幂缩放，QK、PV 使用 FP16 矩阵乘，softmax 和缩放恢复使用 FP32，最后返回 BF16。该部署版本仍是各块转 BF16 后 `cat`。 |
+| `prob_attention.py` | Attention 适配主体。SoC103 上使用分块计算，Query 每块128；开启FP16后，对Q/K/V做二次幂缩放，QK、PV使用FP16矩阵乘，softmax和缩放恢复使用FP32。v0.2在满足保护和形状条件时，直接写入预分配BF16输出；关闭开关则逐块转换后cat。 |
+| `prob_direct_output.py` | BF16写回路由、形状/设备缓存及目标块定位，不依赖历史实验目录。 |
+| `bf16_direct_store/` | FP32→BF16整数RNE TIK内核、动态构建/注册及GIL安全的任务队列桥接。Tensor捕获和recordStream保留，生成内容写入`runtime/`。 |
+| `native_attention/` | SoC103独立QK/在线Softmax/PV TIK融合及队列桥接。保留 `build_native.py` 与原运行时；v0.5 增加精确行max和最终检查/广播内核及包内运行时，默认缓存分别位于 `runtime/native-attention/`、`runtime/optimized-attention/`。 |
+| `prob_native_attention.py` | 默认关闭的SDPA入口路由，逐次核验前缀mask；不支持的dtype、形状、causal/GQA等条件回退。 |
 | `prob_checks.py` | 数值保护。检查 NaN、Inf、FP16 范围及饱和边界，发现异常时报错。 |
+| `bf16_expand/`、`bf16_finite/`、`bf16_io/` | 精确BF16输入展开、指数位有限值检查、FP32输出RNE舍入和带stride原始位复制；不满足条件时回退。 |
+| `modulation_fusion/`、`prob_modulation_fusion.py` | 三段门控/残差及Norm仿射融合，保留原归约和BF16中间舍入。 |
+| `prob_layout_io.py`、`prob_layout_paths.py` | Linear转换及MLP、Q/K、RoPE布局接入和开关。 |
+| `prob_final_norm.py` | 最终输出头Norm按行分块，缓解高显存压力下的工作区申请重试。 |
 | `prob_denoise_timing.py` | 耗时统计。包装 DiT 各层，记录 QKV、Attention、输出投影、MLP、整层等同步耗时。测量本身会增加同步开销，嵌套计时不能直接相加。 |
 | `prob_linear.py` | Linear 的选择性 FP16 适配。包装 vLLM 的 `UnquantizedLinearMethod.apply`，只处理选定的 H3 QKV、Attention 输出、MLP up/gate、MLP down。保留 BF16 权重，计算时缩放并转 FP16，再恢复输出。 |
 | `prob_linear_reference.py` | 精度抽样检查。抽取真实输入的首尾行，在 CPU 上执行 FP32 参考计算，与适配路径比较误差。抽样验证不代表完整视频质量验证。 |
@@ -169,12 +247,15 @@
 
 安装时先获取这些固定提交，再应用补丁；不要把补丁直接应用到其他分支或较新版本的框架源码。
 
-### 3.4 scripts/：请求与结果记录
+### 3.4 scripts/：启动配置、请求与结果记录
 
 | 文件 | 解读 |
 | --- | --- |
 | `benchmark_baseline_tp8.py` | 基准请求客户端，向已启动的服务发送请求、轮询任务并记录结果。它本身不创建八卡服务。 |
 | `smoke_request.py` | 冒烟验证客户端，用于检查服务是否接受请求并推进生成流程。 |
+| `enable-v04.sh` | v0.4阶段计算开关配置，保留该阶段默认关闭候选。 |
+| `enable-v05.sh` | 在v0.4配置上开启四项Attention最终版、Linear输入展开和finite标志批量归约。 |
+| `start-v05-single.sh` | 最新推荐启动器，配置全部累积优化、纯T2VA内存策略和轻量身份记录，关闭额外同步诊断。 |
 
 ### 3.5 根目录文件：安装、版本及校验入口
 
@@ -188,7 +269,9 @@
 | `SHA256SUMS` | 校验部署包文件是否完整、是否被修改。 |
 | `verify_sources.py` | 按 `MANIFEST.json` 检查安装后的选定源码和兼容文件；不验证依赖兼容性或推理正确性。 |
 
-表中的三个测试文件用于回归验证；本次文档更新没有重新运行完整框架测试集。源码校验、依赖检查和推理验收的区别见第 8 节。
+`tests/`提供包内数值、路由、异步生命周期、转换、检查标志和八rank/HCCL验证。它们是独立命令行检查，未接入目标仓库的通用pytest流水线。本次完整框架测试集未运行。源码校验、依赖检查和推理验收的区别见第8节。
+
+`docs/`仅保留版本说明和[验证摘要/回归命令](docs/VALIDATION.md)。详细历史报告、逐卡JSON及各轮实验记录通过来源仓库的固定提交链接访问，本PR不重复归档。运行时代码维护在部署包的`compat/`；`runtime/`为首次使用时生成的缓存，不进入Git或校验包。
 
 ## 4. 适配原理与功能开关
 
@@ -230,32 +313,42 @@ vLLM 没有源码补丁，但 `prob_linear.py` 会包装其 `UnquantizedLinearMe
 | 计算优化 | 选择性 FP16 Attention、QKV、输出投影、MLP | 验证启动器显式开启，不能概括为全模型 FP16 |
 | 数值保护 | 缩放、NaN/Inf 和 FP16 边界检查 | 验证启动器开启；关闭诊断不等于关闭这些保护 |
 | 显存策略 | 纯 T2VA 闲置 encoder 留 CPU，解码前释放 DiT/text | 当前启动器使用；限制参考媒体任务及连续请求 |
-| 可选诊断 | 去噪计时、数值诊断日志、CPU FP32 抽样参考 | 有同步、传输和 CPU 计算开销；已实测入口会开启 |
+| 可选诊断 | 去噪计时、数值诊断日志、CPU FP32 抽样参考 | 有同步、传输和CPU开销；历史诊断入口开启，最新推荐入口关闭额外诊断 |
 
 ### 4.4 主要开关与启动器的最终设置
 
-下表“默认”指模块本身；“验收启动器”指 `start-recorded-single.sh` 调用 `start-stage-release.sh` 后的结果。
+下表“默认”指模块本身；“最新启动器”指第6.2节的 `scripts/start-v05-single.sh`。环境变量需要在启动前固定。
 
-| 功能 | 环境变量 | 模块默认 | 验收启动器 |
+| 功能 | 环境变量 | 模块默认 | 最新启动器 |
 | --- | --- | --- | --- |
 | Attention FP16 | `H3_PROB_ATTN_FP16` | `0` | 设置为 `1` |
 | Attention 数值检查 | `H3_PROB_ATTN_FP16_CHECK` | `0` | 设置为 `1` |
+| BF16直接写回 | `H3_PROB_ATTN_DIRECT_STORE` | `1`，只在受保护FP16及支持形状启用 | 设置为`1`；自定义启动设`0`恢复旧输出路径 |
+| 完整Attention融合 | `H3_PROB_NATIVE_ATTN` | `0` | 设置为`1` |
+| Attention四项内核优化 | `H3_PROB_NATIVE_ROWMAX` | `off`，原v0.3核 | `postmax_vector_broadcast` |
+| 融合局部参考抽样 | `H3_PROB_NATIVE_VALIDATE` | `0` | 清除该变量，关闭额外抽样 |
 | QKV FP16 | `H3_PROB_QKV_FP16` | `0` | 设置为 `1` |
 | MLP up/gate FP16 | `H3_PROB_MLP_UP_FP16` | `0` | 设置为 `1` |
 | MLP down FP16 | `H3_PROB_MLP_DOWN_FP16` | `0` | 设置为 `1` |
 | Attention 输出投影 FP16 | `H3_PROB_ATTN_OUT_FP16` | `0` | 设置为 `1` |
 | 四类投影的数值检查 | `H3_PROB_QKV_FP16_CHECK`、`H3_PROB_MLP_UP_FP16_CHECK`、`H3_PROB_MLP_DOWN_FP16_CHECK`、`H3_PROB_ATTN_OUT_FP16_CHECK` | `1` | 均设置为 `1` |
-| 去噪计时 | `H3_PROB_DENOISE_TIMING_DIR` | 不设置则关闭 | 设置日志目录 |
-| Attention 数值日志 | `H3_PROB_ATTN_DIAGNOSTICS_DIR` | 不设置则关闭 | 设置日志目录 |
-| 四类投影数值日志 | `H3_PROB_QKV_DIAGNOSTICS_DIR`、`H3_PROB_MLP_UP_DIAGNOSTICS_DIR`、`H3_PROB_MLP_DOWN_DIAGNOSTICS_DIR`、`H3_PROB_ATTN_OUT_DIAGNOSTICS_DIR` | 不设置则关闭 | 均设置日志目录 |
-| CPU 精度抽样参考 | `H3_PROB_MLP_UP_REFERENCE_DIR`、`H3_PROB_MLP_DOWN_REFERENCE_DIR`、`H3_PROB_ATTN_OUT_REFERENCE_DIR` | 不设置则关闭 | 均设置日志目录 |
-| 纯 T2VA 闲置组件 CPU 放置 | `H3_PROB_T2VA_IDLE_CPU` | `0` | 设置为 `1`，并提供 `H3_PROB_T2VA_IDLE_DIAGNOSTICS_DIR` |
+| 去噪逐层同步计时 | `H3_PROB_DENOISE_TIMING_DIR` | 不设置则关闭 | 清除该变量 |
+| Attention 数值日志 | `H3_PROB_ATTN_DIAGNOSTICS_DIR` | 不设置则关闭 | 清除该变量 |
+| 四类投影数值日志 | `H3_PROB_QKV_DIAGNOSTICS_DIR`、`H3_PROB_MLP_UP_DIAGNOSTICS_DIR`、`H3_PROB_MLP_DOWN_DIAGNOSTICS_DIR`、`H3_PROB_ATTN_OUT_DIAGNOSTICS_DIR` | 不设置则关闭 | 清除这些变量 |
+| CPU 精度抽样参考 | `H3_PROB_MLP_UP_REFERENCE_DIR`、`H3_PROB_MLP_DOWN_REFERENCE_DIR`、`H3_PROB_ATTN_OUT_REFERENCE_DIR` | 不设置则关闭 | 清除这些变量 |
+| 纯 T2VA 闲置组件 CPU 放置 | `H3_PROB_T2VA_IDLE_CPU` | `0` | 设置为`1` |
 | 解码前释放与记录 | `H3_PROB_STAGE_RELEASE_DIR` | 由阶段释放入口安装 | 设置目录；没有单独的 `0/1` 关闭开关 |
-| 额外调制实验 | `H3_PROB_MODULATION_FP32_GATHER` | `0` | 显式设为 `0`；所需实验模块未打包，不能开启 |
+| FP32条件gather、输入复用 | `H3_PROB_MODULATION_FP32_GATHER`、`H3_PROB_LINEAR_REUSE_FP32_INPUT` | `0` | 均为`1` |
+| BF16有限值位检查、批量标志归约 | `H3_PROB_BF16_FINITE_BITS`、`H3_PROB_BATCH_FINITE_FLAGS` | `0` | 均为`1`，检查仍保留 |
+| 三段外围融合 | `H3_PROB_MODULATION_FUSION` | `off` | `all`，原Norm归约保留 |
+| Norm/Linear输入、Linear输出和MLP/QK布局 | `H3_PROB_NORM_INPUT_CORE`、`H3_PROB_LINEAR_INPUT_CORE`、`H3_PROB_LINEAR_OUTPUT_CORE`、`H3_PROB_MLP_LAYOUT_CORE`、`H3_PROB_QK_LAYOUT_CORE` | `0` | 均为`1` |
+| 最终Norm行分块 | `H3_PROB_FINAL_NORM_CHUNK_ROWS` | `0` | `8192` |
+| native调度与内核身份记录 | `H3_PROB_NATIVE_DIAGNOSTICS_DIR`、`H3_PROB_ROWMAX_EVIDENCE_DIR` | 无目录则关闭 | 新运行目录下保存轻量计数和源码/二进制身份 |
+| 权重metadata候选 | `H3_PROB_LINEAR_WEIGHT_METADATA` | `0` | `0`，本版本不启用 |
 
 阶段释放入口的 import loader 还会调用闲置组件适配，因此仅把 `H3_PROB_T2VA_IDLE_CPU` 改成 `0`，不能视为在这条入口中禁用了该显存策略。不要据此宣称所有组件显存常驻。
 
-CPU 精度参考只在卡 0 的第 0、25、49 层抽取首尾共八行。MLP down 和 Attention 输出投影使用独立的已采样标记；MLP up 的重复抑制依赖对应诊断标记，所以只关闭日志、保留 MLP up 参考时，可能重复运行参考计算。常规运行应成组关闭不需要的诊断，见第 6.4 节。
+历史CPU精度参考在卡0的第0、25、49层抽取首尾共八行。MLP up参考依赖诊断标记抑制重复，只关日志而保留参考可能重复计算；最新启动器成组清除额外诊断。自定义启动和历史诊断见第6.4节。
 
 ### 4.5 不要通过删文件关闭功能
 
@@ -276,7 +369,7 @@ CPU 精度参考只在卡 0 的第 0、25、49 层抽取首尾共八行。MLP do
 | 宿主机 | `/data/h3-prob` | 日志与结果，创建容器前可改 |
 | 容器内 | `/models/MiniMax-H3/FL2VA` | 服务和请求客户端使用的模型路径 |
 | 容器内 | `/experiment-data` | 对应上面的宿主日志目录 |
-| 容器内 | `/opt/h3-prob` | 复制后的部署包、框架源码及兼容代码 |
+| 容器内 | `/opt/h3-prob` | 复制后的部署包、固定框架源码及兼容代码 |
 | 容器内 | `/opt/.venv-h3-prob` | 独立 Python 虚拟环境 |
 
 以下命令均为 Linux bash。标注“宿主机”的命令在 Docker 所在机器执行；进入容器之后的安装命令在容器内执行。每段按顺序执行，检查成功再继续。新终端需要重新设置变量并激活环境。
@@ -390,14 +483,15 @@ ls -ld /models/MiniMax-H3/FL2VA /experiment-data
 
 本次预期为 aarch64、openEuler 24.03 LTS-SP3、Python 3.12.13，`npu-smi` 显示八张 910ProB。宿主系统和容器系统是两回事；本次宿主为 openEuler 22.03，容器系统来自基础镜像。
 
-### 5.6 容器内：获取部署包并校验
+### 5.6 容器内：获取本PR部署包并校验
 
-`/opt/h3-prob` 必须尚不存在。若已有安装，先确认其用途，避免在原目录上覆盖或重复打补丁。
+`/opt/h3-deployment-source` 和 `/opt/h3-prob` 必须尚不存在。以下获取可直接复现本PR的贡献分支，
+复制部署目录后按原固定版本安装。不要覆盖已有安装、复用已修改源码或重复应用补丁。
 
 ```bash
 mkdir -p /opt
-git clone --depth 1 --branch 910A_opt --single-branch \
-  https://github.com/luoyc123/vllm-omni.git /opt/h3-deployment-source
+git clone --depth 1 --branch h3-prob-v05-deployment-20261206 --single-branch \
+  https://github.com/graden11/vllm-omni.git /opt/h3-deployment-source
 git -C /opt/h3-deployment-source rev-parse HEAD \
   | tee /experiment-data/h3-prob-repository-commit.txt
 cp -a /opt/h3-deployment-source/deployment/ascend910-prob /opt/h3-prob
@@ -405,7 +499,12 @@ cd /opt/h3-prob
 sha256sum -c SHA256SUMS
 ```
 
-预期所有文件显示 `OK`。`910A_opt` 后续可能更新，保存提交号用于记录实际安装来源。`/opt/h3-deployment-source` 和 `/opt/h3-prob` 均须尚不存在；`cp -a` 复制本部署目录，并未安装分支根目录的 Omni 源码。后续第 5.9 节仍获取已经验证的固定框架提交。本目录不依赖该仓库提供 Release 附件，也不提供框架源码压缩包、依赖 wheel 或模型。若本部署 PR 尚未合入 `910A_opt`，该目标分支暂不含此目录；此处命令用于合入后的部署。
+预期所有文件显示 `OK`。PR合并后也可从目标仓库的 `910A_opt` 获取相同子目录；
+合并前目标分支尚无此包。保存实际提交号，避免后续分支更新导致版本来源不明确。
+`cp -a` 只复制部署包，没有安装贡献分支根目录的Omni源码。
+本包的运行文件与 `graden11/-@f0530b34376acf07e99072d1f8243f0acc52330e` 逐字节一致，
+本PR精简了重复的历史报告及JSON归档，只保留完整部署、必要回归和文档；运行与测试源码不变，分发来源元数据及校验清单同步更新。该部署包的历史版本标签位于
+[来源仓库](https://github.com/graden11/-/tags)，不要求本目标仓库具有相同标签或Release附件。
 
 ### 5.7 容器内：创建独立虚拟环境
 
@@ -572,85 +671,65 @@ ss -lntp | grep ':18089'
 
 端口检查没有输出表示未发现该监听；八卡应无其他计算任务。不要直接杀掉不明进程，先核对其所属服务。容器即使处于 `running` 状态，也只代表保活命令在运行，不表示 H3 服务已启动。
 
-### 6.2 已实测入口：带诊断的单请求启动
+### 6.2 推荐入口：最新v0.5累积优化
 
-在宿主机执行；若使用不同名称，替换 `h3-prob-clean`：
+宿主机进入容器：
 
 ```bash
 docker exec -it h3-prob-clean bash
 ```
 
-容器内执行：
+在容器的终端A执行，保持进程前台运行，日志写入宿主挂载目录：
 
 ```bash
 cd /opt/h3-prob
-source env.sh
 export MODEL_DIR=/models/MiniMax-H3/FL2VA
-export ARTIFACT_ROOT=/experiment-data/experiments/h3-patch-validation
+export ARTIFACT_ROOT=/experiment-data/experiments/h3-v05
 mkdir -p "$ARTIFACT_ROOT"
 export H3_RUN_DIR="$ARTIFACT_ROOT/run-001"
-bash optimizations-768p/start-recorded-single.sh > "$ARTIFACT_ROOT/run-001-server.log" 2>&1
+bash scripts/start-v05-single.sh > "$ARTIFACT_ROOT/run-001-server.log" 2>&1
 ```
 
-`H3_RUN_DIR` 必须是一个**尚不存在的绝对目录**；启动脚本会创建它。每次新服务使用新的编号，例如 `run-002`，同时修改日志文件名。不要提前 `mkdir "$H3_RUN_DIR"`，也不要复用旧目录。
+`H3_RUN_DIR` 必须是尚不存在的绝对目录；脚本负责创建，不要提前mkdir它。
+每次重启使用新编号，同时更新日志名。终端没有输出是因为日志被重定向，不代表没有运行。
+安装和设备预检未通过时，不要直接启动。此脚本配置与逐项回归见第8.1节，不代表新容器完整推理已重新验收。
 
-这条命令前台运行并把输出写入文件，终端没有持续输出是正常的。保持终端 A，不要用 `docker logs` 代替查看该日志；模型服务由 `docker exec` 启动，其输出按上面的重定向保存。
-
-启动脚本设置的主要配置：
-
-| 项目 | 当前值 |
+| 项目 | 最新启动器设置 |
 | --- | --- |
-| DiT / text encoder 并行 | TP8 / TP8 |
-| USP / ring | 1 / 1 |
-| 精度参数 | `--dtype float16`，同时保留模型内部显式 BF16/FP32 和局部 FP16 适配 |
-| 执行模式 | eager，`TORCH_SDPA` 配合本地 ProB 基础算子回退 |
-| 视频 VAE | tile 模式，启用 tiling，patch parallel size 8 |
-| 数值保护与诊断 | 缩放保护、有限值检查；另开启分层计时和局部 CPU 参考 |
-| 内存策略 | 纯 T2VA 闲置 encoder 留 CPU；去噪结束后 DiT/text 迁 CPU，再解码 |
+| 计算优化 | 四项Attention最终版、BF16直接写回、受保护局部FP16投影、输入复用、finite检查、外围融合、转换/布局、最终Norm分块 |
+| 模型权重/接口 | 原BF16/FP32保留，局部矩阵乘受保护转FP16，不是全模型FP16 |
+| 并行 | DiT TP8、文本TP8、USP1、ring1，eager、TORCH_SDPA |
+| VAE | tile、tiling、patch parallel size 8 |
+| 内存策略 | 纯T2VA闲置编码组件留CPU；解码前DiT/text卸载；每进程一条请求 |
+| 诊断 | 清除额外逐层同步计时和CPU参考；保留数值保护、native调度与内核身份记录 |
 
-`--dtype float16` 不会覆盖模型所有显式精度设置。当前权重及多数隐藏状态接口仍是 BF16，主要投影和 QK/PV 临时使用带二次幂缩放保护的 FP16，softmax/恢复等保留 FP32。不要将本启动器描述为全模型 FP16、全组件显存常驻或长期多请求服务。
+### 6.3 终端B：观察日志并等待健康检查
 
-### 6.3 终端 B：查看日志和健康状态
-
-宿主机打开第二个终端，同样进入容器，然后执行：
+另一终端进入同一容器后执行：
 
 ```bash
 cd /opt/h3-prob
 source env.sh
-tail -n 60 /experiment-data/experiments/h3-patch-validation/run-001-server.log
+tail -n 60 /experiment-data/experiments/h3-v05/run-001-server.log
 curl --fail http://127.0.0.1:18089/health
 ```
 
-尚未初始化完成时健康检查可能连接失败，先查看日志，稍后重新检查；不要把该阶段计入去噪耗时。首次服务启动还需加载权重、初始化通信和运行环境，首次请求仍可能发生 CANN 单算子编译。
+加载期间health可能尚不可用，先看日志；health成功后再提交一条请求。启动时间与请求时间分别记录。
+用 `tail -f` 可以持续查看去噪步骤；服务由容器内命令启动，不用 `docker logs` 替代该日志。
 
-### 6.4 常规运行的诊断关闭方式
+### 6.4 自定义启动、历史诊断与回退
 
-第 6.2 节是已经完成新容器首步验收的入口，它会强制设置计时、数值日志和 CPU 参考目录。只在外面 `unset` 再执行 `start-recorded-single.sh`，这些变量仍会被重新设置，不能达到关闭效果。
+`source env.sh` 后执行 `source scripts/enable-v05.sh` 可设置累积计算开关；
+自定义启动仍须显式设置闲置CPU放置、阶段卸载和新的运行目录。主要开关见第4节和第8.1节。
+启动前固定环境，首次内核和CANN缓存按第8.1节说明管理。
 
-如果只需要计算，不需要附加计时与参考检查，可直接使用它调用的 `start-stage-release.sh`，显式保留相同的显存策略和数值保护，清除附加诊断变量。以下在新的容器终端执行：
+要保留其它优化但使用旧融合核，在自定义启动流程中设置 `H3_PROB_NATIVE_ROWMAX=off`；
+`H3_PROB_NATIVE_ATTN=0` 可关闭整个native路由。默认新路径仍关闭，最新启动器会显式开启。
+调用 `start-v05-single.sh` 会重新设置最终累积配置，不能在外部设旧值就声称已回退。
 
-```bash
-cd /opt/h3-prob
-source env.sh
-export MODEL_DIR=/models/MiniMax-H3/FL2VA
-export ARTIFACT_ROOT=/experiment-data/experiments/h3-patch-validation
-mkdir -p "$ARTIFACT_ROOT"
-export H3_RUN_DIR="$ARTIFACT_ROOT/run-regular-001"
-mkdir "$H3_RUN_DIR"
-export H3_PROB_T2VA_IDLE_CPU=1
-export H3_PROB_MODULATION_FP32_GATHER=0
-export H3_PROB_STAGE_RELEASE_DIR="$H3_RUN_DIR/stage-release"
-export H3_PROB_T2VA_IDLE_DIAGNOSTICS_DIR="$H3_RUN_DIR/placement"
-unset H3_PROB_DENOISE_TIMING_DIR
-unset H3_PROB_ATTN_DIAGNOSTICS_DIR H3_PROB_QKV_DIAGNOSTICS_DIR
-unset H3_PROB_MLP_UP_DIAGNOSTICS_DIR H3_PROB_MLP_DOWN_DIAGNOSTICS_DIR H3_PROB_ATTN_OUT_DIAGNOSTICS_DIR
-unset H3_PROB_MLP_UP_REFERENCE_DIR H3_PROB_MLP_DOWN_REFERENCE_DIR H3_PROB_ATTN_OUT_REFERENCE_DIR
-bash optimizations-768p/start-stage-release.sh > "$ARTIFACT_ROOT/run-regular-001-server.log" 2>&1
-```
-
-此入口不使用 `start-recorded-single.sh`，所以由上述命令创建 `H3_RUN_DIR`，目录仍须尚不存在。这里仅关闭附加计时、数值日志和 CPU 参考，`*_FP16_CHECK=1`、FP16 缩放保护、闲置 CPU 放置和解码前阶段释放仍由原启动器保留。
-
-**验证口径：**关闭诊断的环境设置和底层服务参数可与实测启动器逐项对照；它不是此前新容器实际运行首步时使用的配置。本次文档整理不新增模型请求或无诊断模式的性能、输出质量验收，因此首次复现优先使用第 6.2 节。关闭诊断后的真实速度需要另测，不能由日志开销推算。
+`optimizations-768p/start-recorded-single.sh` 是历史基础配置的诊断入口，会重新设置condition gather、
+逐层同步计时和CPU参考；不要与 `enable-v05.sh` 混用来测最新性能。
+复现历史部署使用[来源仓库版本标签](https://github.com/graden11/-/tags)及该版本README。
 
 ### 6.5 停止与重新启动
 
@@ -682,7 +761,7 @@ docker exec -it h3-prob-clean bash
 cd /opt/h3-prob
 source env.sh
 python scripts/smoke_request.py \
-  --output-dir /experiment-data/experiments/h3-patch-validation/run-001/request \
+  --output-dir /experiment-data/experiments/h3-v05/run-001/request \
   --timeout 1800
 ```
 
@@ -690,13 +769,13 @@ python scripts/smoke_request.py \
 
 ### 7.2 768P 基准请求
 
-使用新的服务进程和新的运行目录，例如 `run-002`；启动方法仍是第 6 节，需同步修改 `H3_RUN_DIR` 和日志名。健康检查成功后执行：
+小规格请求完成后，先按第6.5节停服；再使用新的服务进程和新的运行目录，例如 `run-002`；启动方法为第6.2节，需同步修改 `H3_RUN_DIR` 和日志名。健康检查成功后执行：
 
 ```bash
 cd /opt/h3-prob
 source env.sh
 python scripts/benchmark_baseline_tp8.py \
-  --output-dir /experiment-data/experiments/h3-patch-validation/run-002/request
+  --output-dir /experiment-data/experiments/h3-v05/run-002/request
 ```
 
 客户端固定请求为 T2VA、1344×768、124 **总帧**、24 fps、请求 5 秒、8 步、seed1101、video/audio flow shift 12/3，红狐狸森林提示词。模型地址固定 `/models/MiniMax-H3/FL2VA`、服务端口 18089。只改服务端 `MODEL_DIR` 不会自动改变客户端模型字段。
@@ -722,9 +801,43 @@ python scripts/benchmark_baseline_tp8.py \
 
 ## 8. 测试验证情况
 
-### 8.1 新容器实测证据（2026-11-30）
+### 8.1 当前v0.5 内核优化、完整请求与缓存对照
 
-2026-11-30 从镜像创建独立容器，实测部署包提交为 `3528f1240383e9ae0ab0fad8d9ead16e7de7ddb5`。后续到本次文档整理，锁定依赖、框架补丁、兼容代码和启动脚本不变；文档和文件校验清单随整理更新。复现时仍保存自己实际获取的仓库提交。
+本地[验证摘要与回归命令](docs/VALIDATION.md)保留测试条件和验证边界；详细数据链接到固定源码提交，不依赖来源仓库后续main内容。
+
+本版本在 v0.4 上增加四项 Attention 改进：精确位重排行 max、检查常量复用与冗余重置消除、精确半字广播、八行向量广播。Q/K tile32/128、FP32数学及求和顺序、范围/有限值检查、原舍入边界和 BF16 输出保留。Linear 输入展开及检查标志批量归约在本阶段完成累积完整生成验收。没有接入诊断用无检查、max重放、完整Norm归约原型或权重自动恢复。
+
+最新完整启动流程见第6.2节。自定义启动先 `source env.sh`，再执行 `source scripts/enable-v05.sh`，并配置CPU放置及解码前卸载。
+
+| 控制项 | 默认/作用 |
+| --- | --- |
+| `H3_PROB_NATIVE_ATTN=1` | 启用受支持形状的融合路由；默认0，不满足条件回退 |
+| `H3_PROB_NATIVE_ROWMAX=postmax_vector_broadcast` | 四项新改进最终版；默认 `off`，保留 v0.3 内核 |
+| `H3_PROB_NATIVE_ROWMAX=row_native_transpose_tree_offsets` | 仅行max改进，供阶段复现；不包含后续检查/广播改进 |
+| `H3_PROB_LINEAR_INPUT_CORE=1`、`H3_PROB_BATCH_FINITE_FLAGS=1` | 默认0，v0.5配置显式开启；原检查位置及错误标签保留 |
+| `H3_PROB_NATIVE_CACHE`、`H3_PROB_ROWMAX_CACHE` | 可选持久化缓存目录；包含源码hash及shape/valid Key专用产物 |
+| `H3_PROB_ATTN_DIRECT_STORE=0` | 关闭BF16直接写回，使用保留输出路径；默认启用 |
+
+要回到旧融合核，在自定义启动流程中设 `H3_PROB_NATIVE_ROWMAX=off`；调用 `start-v05-single.sh` 会重新选最终配置。要完整复现历史部署版本，使用对应Git标签。
+
+| 提示词和条件 | 文本编码 / 秒 | 去噪 / 秒 | decode / 秒 | 整单，不含启动 |
+| --- | ---: | ---: | ---: | ---: |
+| 木船，已有对应磁盘缓存 | 31.183 | 755.191 | 138.035 | 15分30秒 |
+| 狐狸，已有对应磁盘缓存 | 22.307 | 766.369 | 172.767 | 16分07秒 |
+| 新火车规格，首次 | 193.919 | 911.391 | 151.414 | 21分04秒 |
+| 火车，原样复测 | 21.980 | 759.972 | 162.355 | 15分50秒 |
+
+均为1344×768、124帧、8卡、8步、seed1101，四项优化及此前累积优化全部开启。实际文本31/35/45个token，Q/K37760不变，有效Key37741/37745/37755。79份运行源码及除提示词外参数一致；每条请求重启服务、保留磁盘缓存，无请求预热。启动345.787～366.631秒单列，完整视频/音频校验通过；每卡400次主干native调用，总3200次。
+
+新火车规格首次共享构建一次自研核25.017秒，其余卡等待后复用；复测未构建自研核。文本及去噪首步贡献主要差额，稳定步骤仍约86～88秒。CANN CompileOp包含缓存查找、准备和可能的编译且可重叠，不能把整单少314.539秒全部称为纯编译。已有磁盘缓存也不等于同worker预热。
+
+模型内 TP8 增量 A/B 及单卡测量范围另见[v0.5报告](https://github.com/graden11/-/blob/f0530b34376acf07e99072d1f8243f0acc52330e/docs/optimizations/attention-kernel-20261205/README.md)。打包后核心builder与实测源码逐字节一致，补做包内精度/异常/回退和八rank检查；完整请求记录来自原实验部署，不代表新容器或调整包内导入后重新跑过完整模型。
+
+显存峰值仍高：API allocator29786MiB，HBM采样约32.65GB；上述每条当前请求rank0均有一次20MiB分配失败后回收重试，最终成功。卸载策略保留。首次规格准备、连续请求生命周期及已知文本归约波动尚未解决；媒体完整校验不代表全量数值或视觉等价。
+
+### 8.2 新容器实测证据（2026-11-30）
+
+2026-11-30 从镜像创建独立容器，实测部署包提交为 `3528f1240383e9ae0ab0fad8d9ead16e7de7ddb5`。下表对应基础版的当时证据；基础版可通过`h3-prob-v0.1-baseline`标签获取。v0.2增加BF16直接写回并更新身份清单，不能把本次接入追认为那次新容器已验证的runtime。复现时保存自己实际获取的提交或标签。
 
 | 验证项目 | 实际结果 | 边界 |
 | --- | --- | --- |
@@ -734,14 +847,14 @@ python scripts/benchmark_baseline_tp8.py \
 | `verify_sources.py` | `checked: 30`，`mismatches: []` | 校验指定文件身份，不等于算子或质量验收 |
 | torch / torch_npu / 设备 | 2.10.0+cpu / 2.10.0.post4，SoC103 / 8 卡 | NPU 导入与识别通过 |
 | `pip check` | 退出码 1，10 项已知输出与旧环境一致 | 依赖声明并非全部满足，详见第 5.13 节 |
-| 模型服务 | 启动并通过健康检查 | 实测使用第 6.2 节的带诊断入口 |
+| 模型服务 | 启动并通过健康检查 | 当时使用历史`optimizations-768p/start-recorded-single.sh`诊断入口，不是本版本最新启动器 |
 | 768P 请求 | 八卡分别完成 50 个 DiT 层，进度到第 1/8 去噪步 | 随后主动停止；不是 OOM 导致停止 |
 | 新容器完整八步、VAE 与最终媒体 | 未在该轮验收 | 不能据首步结果声称完整推理通过 |
 | 关闭诊断的常规入口 | 本次检查其命令和开关与实测入口的对应关系 | 没有新增模型推理或性能结果 |
 
 新容器首步停止后的容器退出码为 137，`OOMKilled=false`，与主动停容器的记录一致。历史成功任务标识仍保留在 `MANIFEST.json`；它不替代本轮新容器的完整媒体验收。字段 `fresh_install_and_inference_verified: false` 保留完整推理尚未验收的含义。
 
-### 8.2 新容器首步的耗时口径
+### 8.3 新容器首步的耗时口径
 
 | 已记录指标 | 实测值 | 包含内容 |
 | --- | --- | --- |
@@ -751,7 +864,7 @@ python scripts/benchmark_baseline_tp8.py \
 
 这是冷缓存、开启诊断的首步记录，不是稳态八步平均值。首层包含显著首次使用/编译开销，各层同步计时和 CPU 参考也有代价；不能直接与另一平台的热身后端到端数据比较。嵌套计时不相加，单算子实验收益也不直接外推为整请求收益。
 
-### 8.3 历史完整八步验证（2026-11-27）
+### 8.4 历史完整八步验证（2026-11-27）
 
 历史记录已找到并复核：任务 `video_gen_afaa94c7f4d54c71aecea9fb67de41b3`，完成时间为 2026-11-27 04:19:46 UTC。API 状态 `completed`、progress 100、error 为 null；原始服务日志有 `8/8 [42:34<00:00]` 进度，重新统计八张卡各有 400 条主干层完成记录，即每卡 8 步×50 层，总计 3200 条。
 
@@ -773,15 +886,36 @@ python scripts/benchmark_baseline_tp8.py \
 
 该轮解码前阶段释放使每卡 allocator allocated 从约 22.996 GiB 降至 9.285 GiB，减少约 13.711 GiB；此差值包含迁移和衍生缓存清理，不能全部算作权重。各卡同步、搬运、清缓存和记录耗时约 4.52–7.16 秒，八卡并发，不相加；两类 VAE 均完成，没有 OOM。
 
-重新对照历史 `source-snapshot`，七个 `compat/*.py` 文件和 `prob_stage_release.py` 均与当前发布文件逐字节一致；路径和启动编排由打包脚本整理，不能据此声称所有历史目录文件完全相同。九份 CPU 局部参考记录全部通过。
+当时重新对照历史`source-snapshot`，七个`compat/*.py`文件和`prob_stage_release.py`均与基础版发布文件逐字节一致；v0.2的`prob_attention.py`已增加写回路由，不再宣称与旧快照完全相同。路径和启动编排由打包脚本整理，不能据此声称所有历史目录文件完全相同。九份CPU局部参考记录全部通过。
 
-证据包括当次 `request.json`、`status.json`、`validation.json`、`result.json`、服务日志、八卡分层计时和实际 MP4，均已保留于实验归档。记录证明历史版本完成过一次完整生成，但不代表与其他精度路径的最终 latent 或主观画质等价，也不证明持续多请求服务或无诊断热态性能。第 8.1 节的新容器当次仍只验收到首步，二者分别陈述。
+证据包括当次 `request.json`、`status.json`、`validation.json`、`result.json`、服务日志、八卡分层计时和实际 MP4，均已保留于实验归档。记录证明历史版本完成过一次完整生成，但不代表与其他精度路径的最终 latent 或主观画质等价，也不证明持续多请求服务或无诊断热态性能。第8.2节的新容器当次仍只验收到首步，二者分别陈述。
 
-### 8.4 本次 README 整理的核查范围
+### 8.5 历史README整理的核查范围
 
 此次只合并说明、调整章节和校验清单，不改变已实测的安装与验收启动命令、依赖、框架补丁或运行代码。核查命令语法、文件与变量引用、固定提交与源码校验记录，并对照新容器安装日志和首步结果。关闭诊断入口另行与原启动器做无模型的参数/环境核对。
 
-本次不重新安装依赖、不运行新的 768P 或完整八步请求，也不声称完整框架测试、所有性能工具或视频质量验证通过。当前部署未包含后来的 Attention 分组输出、FP32 预分配写回和位视图搬运实验。
+该次文档整理没有重新安装依赖、运行新的768P或完整八步请求，也没有声称完整框架测试、所有性能工具或视频质量验证通过。当时基础版不包含后来的Attention分组输出、FP32预分配写回等实验；v0.2接入情况另列如下。
+
+### 8.6 v0.2 BF16写回部署接入
+
+2026-12-03把之前只作为资料发布的BF16写回接入根兼容层，并用待发布runtime复测10类Attention对照、9类异常输入、48次stream/生命周期及八rank/HCCL。验证入口与结果见[BF16接入说明](https://github.com/graden11/-/blob/f0530b34376acf07e99072d1f8243f0acc52330e/docs/optimizations/bf16-direct-store-20261202/README.md)。
+
+历史远端实验overlay曾完整生成124帧768P八步音视频，但本次部署接入没有新建干净容器或重跑完整版；不把两种集成方式混作同一验收。`MANIFEST.json`记录本版本文件身份，根`SHA256SUMS`覆盖当前可分发文件。原标签与历史报告保留各自版本和测量口径。
+
+### 8.7 v0.3融合Attention部署接入
+
+独立编写的C100融合以32行Query、128个Key为tile，在片上执行QK、前缀mask、在线FP32 Softmax及PV累积。输入准备和最终BF16直接写回仍在融合内核外；不包含QKV/输出投影、通信、MLP或VAE。适用范围、开关、原实验和本次包内复测见[融合Attention说明](https://github.com/graden11/-/blob/f0530b34376acf07e99072d1f8243f0acc52330e/docs/optimizations/native-attention-20261203/README.md)。
+
+```bash
+H3_PROB_NATIVE_ATTN=1 H3_PROB_ATTN_DIRECT_STORE=1 \
+  bash optimizations-768p/start-stage-release.sh
+```
+
+当日原实验完整768P八步耗时2322.313秒，diffuse1640.183秒；124帧和音频完整解码通过，8卡各400次融合命中。与历史记录相比整单低16.35%、diffuse低34.11%，但存在跨机器、缓存、同步诊断及FP32条件gather差异，不能宣称这些比例是融合独立收益。相同机器真实层Attention中位数2196.4→1606.8ms，是另一范围的证据。
+
+本次根部署只接入融合，不改变v0.2的Linear/调制配置；因此原实验时长不能承诺为新标签安装后的固定性能。本次包装后另做入口/回退/异常输入和八rank/HCCL复测，没有新建干净容器或重跑模型。
+
+解码比历史多387.452秒，核查指向首次CANN编译和图准备，音频相同形状缓存重放已支持这一判断；不把解码差异归到去噪融合。视频差额未完整单独复现。启动预热和连续多请求恢复尚未实现，仍按每进程一请求使用。
 
 ## 9. 已知限制与常见问题
 
@@ -797,6 +931,7 @@ python scripts/benchmark_baseline_tp8.py \
 | 容器 running，但没有服务 | 保活命令运行不等于服务已启动 | 按第 6 节在容器中启动服务 |
 | `docker logs` 看不到推理日志 | 服务由 `docker exec` 启动并单独重定向 | 查看指定的 `*-server.log` |
 | 首层比后续层慢 | 首次算子编译/初始化，以及抽样参考等开销 | 结合首次使用和诊断记录判断；不把首层当稳态 |
+| 换提示词首次约21分钟、重复约16分钟 | 文本token及有效Key变化可能产生新的CANN和自研专用规格 | 保留匹配软件版本和源码的磁盘缓存，分别记录启动、首步及稳定步骤；尚无任意规格预热方案 |
 | 诊断模式慢 | 同步计时、CPU 参考、传输及记录都会增加耗时 | 明确记录启动模式；按第 6.4 节关闭附加诊断后需另测 |
 | OOM 或显存异常 | 权重驻留、激活、临时张量、其他进程和分配器均需区分 | 保存完整栈、阶段显存和设备进程信息，再定位；不把所有问题归为 CANN 不兼容 |
 | 第二条请求不能直接运行 | 解码前 DiT/text 已移至 CPU，没有自动恢复 | 每个服务进程一条请求，停止后重新启动 |
@@ -807,3 +942,8 @@ python scripts/benchmark_baseline_tp8.py \
 安装或启动失败时，保留容器名称、镜像身份、仓库提交、执行命令、完整报错、包版本、源码校验和 `npu-smi info`。`/experiment-data` 下保留服务日志、placement、阶段释放、分层计时、数值诊断及局部参考结果；关闭某项诊断后对应文件不再生成，不代表程序一定失败。
 
 报告问题时区分 CANN、torch_npu、vLLM、vLLM-Ascend、vLLM-Omni 的职责，注明已复现原因和未验证判断。记录现场后再决定算子、依赖、精度、并行、卸载和超时的调整，不静默改变后继续声称复现同一环境。
+
+
+### v0.4 转换与布局开关
+
+可显式启用 `H3_PROB_LINEAR_OUTPUT_CORE=1`、`H3_PROB_MLP_LAYOUT_CORE=1`、`H3_PROB_QK_LAYOUT_CORE=1`、`H3_PROB_NORM_INPUT_CORE=1` 和 `H3_PROB_FINAL_NORM_CHUNK_ROWS=8192`。它们默认关闭，不满足 SoC103、BF16、连续/对齐布局或推理条件时回退原实现；必要的 BF16 舍入、FP32 数学、finite 检查和解码前权重卸载保持不变。

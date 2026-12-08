@@ -66,6 +66,10 @@ def patch(module):
 
     cls.decode = decode
     cls._prob_stage_release = True
+    if int(os.environ.get("H3_PROB_FINAL_NORM_CHUNK_ROWS", "0")) > 0:
+        from prob_final_norm import patch as patch_final_norm
+
+        patch_final_norm(module)
 
 
 class Loader(importlib.abc.Loader):

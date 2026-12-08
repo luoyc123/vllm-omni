@@ -21,7 +21,9 @@ _original_swiglu = torch_npu.npu_swiglu
 def _prob_swiglu(x, dim=-1):
     if x.device.type == "npu" and torch.npu.get_soc_version() == 103:
         gate, up = x.chunk(2, dim=dim)
-        return functional.silu(gate.contiguous()) * up.contiguous()
+        from prob_layout_paths import contiguous
+
+        return functional.silu(contiguous(gate, 'MLP_LAYOUT_CORE')) * contiguous(up, 'MLP_LAYOUT_CORE')
     return _original_swiglu(x, dim=dim)
 
 
@@ -43,7 +45,12 @@ torch.Tensor.nan_to_num = _prob_nan_to_num
 # Separate opt-in from attention. Registered parameters and H3 interfaces stay BF16.
 import os
 
-if os.environ.get("H3_PROB_MODULATION_FP32_GATHER", "0") == "1":
+from prob_layout_paths import install as install_layout_paths
+
+install_layout_paths()
+
+if (os.environ.get("H3_PROB_MODULATION_FP32_GATHER", "0") == "1"
+        or os.environ.get("H3_PROB_MODULATION_FUSION", "off") != "off"):
     from prob_modulation import install as install_modulation
 
     install_modulation()
@@ -65,3 +72,13 @@ if os.environ.get("H3_PROB_T2VA_IDLE_CPU", "0") == "1":
     from prob_t2va_idle_cpu import install as install_t2va_idle_cpu
 
     install_t2va_idle_cpu()
+
+if os.environ.get("H3_PROB_NATIVE_ATTN", "0") == "1":
+    from prob_native_attention import install as install_native_attention
+
+    install_native_attention()
+
+if int(os.environ.get("H3_PROB_FINAL_NORM_CHUNK_ROWS", "0")) > 0:
+    from prob_final_norm import install as install_final_norm
+
+    install_final_norm()
