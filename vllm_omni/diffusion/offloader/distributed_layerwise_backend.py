@@ -18,6 +18,7 @@ This module implements the RFC-1 "Distributed Layerwise Offload" mechanism that:
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 import weakref
@@ -262,6 +263,9 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         # weights, even if is_materialized sees a non-empty tensor left by
         # the other group.
         self._is_group_first: bool = False
+        self._h3_cache_first = False
+        self._h3_first_weights: dict[torch.dtype, torch.Tensor] | None = None
+        self._h3_first_ready_event: Any | None = None
 
         # Group ID for per-slot contamination tracking.  Shared across all
         # hooks in the same group.  When a hook prefetches into a slot, it
@@ -666,8 +670,20 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         evt = current_omni_platform.Event()
         gpu_weights = self.gpu_buffers[slot]
         assert gpu_weights is not None, f"gpu_buffers[{slot}] not allocated"
+        if self._h3_cache_first and self._h3_first_weights is None:
+            self._h3_first_weights = {
+                dtype: torch.empty(size, dtype=dtype, device=self.device)
+                for dtype, size in self._ag_output_sizes.items()
+            }
 
-        if self.dp_size <= 1 or self.dp_group is None:
+        if self._h3_cache_first and self._h3_first_ready_event is not None:
+            self.copy_stream.wait_event(self._h3_first_ready_event)
+            assert self._h3_first_weights is not None
+            with current_omni_platform.stream(self.copy_stream):
+                for dtype, cached in self._h3_first_weights.items():
+                    gpu_weights[dtype][: cached.numel()].copy_(cached, non_blocking=True)
+                evt.record(self.copy_stream)
+        elif self.dp_size <= 1 or self.dp_group is None:
             if self.rank_local_mmap and self.registered_mmap:
                 with current_omni_platform.stream(self.copy_stream):
                     self._copy_mmap_sources_to_device(
@@ -708,6 +724,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                             local_shard,
                             self.dp_group,
                         )
+                    if self._h3_cache_first:
+                        self._save_h3_first_weights(gpu_weights)
                     evt.record(self.comm_stream)
             else:
                 for dtype_manifest in self.manifest.dtypes:
@@ -741,7 +759,12 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                             self._ag_done_events[input_slot].record(self.comm_stream)
                         self._chunk_reuse_events[input_slot] = self._ag_done_events[input_slot]
                 with current_omni_platform.stream(self.comm_stream):
+                    if self._h3_cache_first:
+                        self._save_h3_first_weights(gpu_weights)
                     evt.record(self.comm_stream)
+
+            if self._h3_cache_first and self._h3_first_ready_event is None:
+                self._h3_first_ready_event = evt
 
         self.ready_events[slot] = evt
         self._prefetch_done = evt
@@ -755,6 +778,11 @@ class DistributedLayerwiseOffloadHook(ModelHook):
             self._shared_slot_owner[slot] = id(self)
 
         self._bind_next_block(gpu_weights)
+
+    def _save_h3_first_weights(self, gpu_weights: dict[torch.dtype, torch.Tensor]) -> None:
+        assert self._h3_first_weights is not None
+        for dtype, cached in self._h3_first_weights.items():
+            cached.copy_(gpu_weights[dtype][: cached.numel()], non_blocking=True)
 
     def _bind_next_block(self, gpu_weights: dict[torch.dtype, torch.Tensor]) -> None:
         for target, dtype, offset, numel, shape, stride in self._cached_repoint:
@@ -889,7 +917,17 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         # waits for weights before reading them.  The redundant wait_event
         # caused cascading NPU stream synchronization stalls (~10ms/layer).
         next_slot = 1 - self.current_slot
-        self.prefetch_layer(next_slot, non_blocking=True)
+        if self._h3_cache_first:
+            # The other DiT group uses these shared slots next. Its first
+            # block will copy from the retained full weights on entry.
+            self._prefetched_slot = next_slot
+            self.ready_events[next_slot] = None
+            if self._shared_slot_group is not None:
+                self._shared_slot_group[next_slot] = -1
+            if self._shared_slot_owner is not None:
+                self._shared_slot_owner[next_slot] = -1
+        else:
+            self.prefetch_layer(next_slot, non_blocking=True)
 
         return args, kwargs
 
@@ -1247,6 +1285,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._host_weight_lease: HostWeightLease | None = None
         self._host_registration: HostRegistration | None = None
         self._mmap_transforms_by_tensor_id: dict[int, Any] = {}
+        self._exact_adaln_controller: Any | None = None
         self._poisoned_reason: str | None = None
 
     def load_resident_layers(self) -> None:
@@ -1716,6 +1755,14 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             hook._prev_hook = hooks[index - 1]
             hook.current_slot = index % 2
         hooks[1]._is_group_first = True
+        if (
+            os.environ.get("VLLM_OMNI_H3_DLO_FIRST_CACHE") == "1"
+            and component == DIT_COMPONENT
+            and len(block_list) in (2, 50)
+            and type(block_list[0]).__module__.startswith("vllm_omni.diffusion.models.minimax_h3")
+            and group_size > 1
+        ):
+            hooks[0]._h3_cache_first = True
         return hooks
 
     def _try_layerwise_offload_encoder(self, component: ResolvedComponent) -> bool:
@@ -1959,6 +2006,11 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 )
             logger.info("DLO is using host tensors materialized by the ordinary loader")
 
+        if os.environ.get("H3_EXACT_ADALN_PRECOMPUTE", "0") == "1":
+            from vllm_omni.diffusion.models.minimax_h3.exact_adaln_precompute import install_exact_adaln_candidate
+
+            self._exact_adaln_controller = install_exact_adaln_candidate(pipeline, self)
+
         # Apply each selected encoder transfer while keeping explicit VAEs and
         # unselected components resident.
         prepare_pipeline_components(
@@ -2134,6 +2186,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             or self._staged_components
             or self._resident_layer_group is not None
             or self._residency_pipeline_ref is not None
+            or self._exact_adaln_controller is not None
         )
         if (
             not self.enabled
@@ -2207,6 +2260,14 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 [("restoring resident DLO blocks", self._resident_layer_group.restore_to_cpu)]
             )
 
+        exact_adaln_error = None
+        if self._exact_adaln_controller is not None and sync_error is None:
+            exact_adaln_error = run_cleanup_steps(
+                [("restoring exact AdaLN modules", self._exact_adaln_controller.uninstall)]
+            )
+            if exact_adaln_error is None:
+                self._exact_adaln_controller = None
+
         lifecycle_error = next(
             (
                 error
@@ -2217,6 +2278,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     removal_error,
                     encoder_error,
                     resident_error,
+                    exact_adaln_error,
                 )
                 if error is not None
             ),

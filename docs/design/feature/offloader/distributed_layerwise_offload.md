@@ -40,6 +40,30 @@ detailed contracts and validation boundaries.
 
 ## Status
 
+### Opt-in MiniMax-H3 first-block and AdaLN schedule caches
+
+For the four-rank H3 AllGather path, `VLLM_OMNI_H3_DLO_FIRST_CACHE=1`
+retains the first complete weight block of each 2-block/50-block DiT group.
+Subsequent group entries copy from those retained weights, while the tail
+skips a prefetch into a shared slot that the next group would overwrite.
+This preserves the ordinary path when unset and adds two full blocks of NPU
+storage when enabled.
+
+`H3_EXACT_ADALN_PRECOMPUTE=1` is a separate, narrower experiment for eager,
+native BF16, TP1 H3 T2VA with 50 steps and no dynamic adapters or edits. It
+removes the main DiT AdaLN projections from DLO's block inventory, retains
+their original CPU weights, and prepares the exact projection outputs for
+the request's full timestep schedule before the denoise loop. With
+`H3_EXACT_ADALN_REUSE=1`, it reuses that plan only when its embedding digest,
+parameter versions and device match. An all-rank CPU-group readiness check
+precedes denoising. Disable/rollback restores the original modules after
+pending device work is drained. Unsupported requests fail explicitly.
+
+These paths require same-revision NPU end-to-end and quality validation;
+historical experiment timings are not evidence for the current revision.
+
+### General availability
+
 DLO is implemented for multi-device diffusion execution. The default public
 transfer is `rank-local`; setting a selected component's
 `layer_options.NAME.weight_transfer` to `allgather` enables weight sharding across a

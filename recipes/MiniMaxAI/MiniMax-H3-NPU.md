@@ -195,6 +195,80 @@ Notes:
   service into 64 GB HBM per device (Atlas 800I A3). Host (CPU) memory usage
   is high with this option.
 
+### Experimental four-card MiniMax-H3 optimization stack
+
+This opt-in profile reproduces the **configuration** of the earlier four-card
+T2VA experiment. Its historical 172.515 s result was measured with a different
+runtime revision and is **not** a benchmark of this branch. Use four 910B2
+devices, native BF16 FL2VA weights, a single request at a time, and a 50-step
+T2VA request. Warm the service before timing. The experimental AdaLN path
+rejects edits, adapters, non-T2VA tasks, and other step counts.
+
+LaserAttention input fusion lives in MindIE-SD, not this repository. Install
+the `feat/laser-fused-preprocess-20261201` branch of
+[`weixin_51634168/MindIE-SD`](https://gitcode.com/weixin_51634168/MindIE-SD/tree/feat/laser-fused-preprocess-20261201)
+inside the image. Check its version and operator availability before enabling
+`MINDIE_SD_LA_FUSED_PREPROCESS=1`; unsupported shapes fall back to the normal
+Laser preprocessing. This Laser path is not available on A5/950 devices.
+
+```bash
+git clone -b feat/laser-fused-preprocess-20261201 \
+  https://gitcode.com/weixin_51634168/MindIE-SD.git
+cd MindIE-SD
+python setup.py bdist_wheel
+pip install --no-deps dist/mindiesd-*.whl
+```
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export MINDIE_SD_FA_TYPE=ascend_laser_attention
+export MINDIE_SD_LA_FUSED_PREPROCESS=1
+export H3_EXACT_ADALN_PRECOMPUTE=1
+export H3_EXACT_ADALN_REUSE=1
+export H3_SHM_RECV_ZERO_COPY=1
+export VLLM_OMNI_H3_ASYNC_QKV=1
+export VLLM_OMNI_H3_DLO_FIRST_CACHE=1
+export DIFFUSION_CACHE_BACKEND=cache_dit
+
+vllm serve /data/models/minimax-h3/FL2VA \
+  --omni --host 127.0.0.1 --port 9102 \
+  --trust-remote-code --model-class-name MiniMaxH3Pipeline \
+  --num-gpus 4 --usp 4 --ring 1 --text-encoder-tp-size 4 \
+  --vae-parallel-mode tile --vae-use-tiling --vae-patch-parallel-size 4 \
+  --enable-distributed-layerwise-offload \
+  --diffusion-attention-backend FLASH_ATTN
+```
+
+The first DLO AllGather of each 2-block and 50-block group populates the
+retained first-block weights. Later group entries reuse them and skip the
+overwritten tail prefetch; allow extra NPU memory for two full blocks. The
+AdaLN option stages the original projections before DLO hook installation,
+precomputes the exact 50-step time plan, and reuses it only when the time
+embedding, weights and device match. It retains roughly 1 GiB per rank. The
+async QKV path changes launch order only for strict four-rank BF16 H3 inputs.
+The zero-copy receive path keeps the shared-memory mapping alive through the
+NumPy/tensor view; the sender still copies into shared memory.
+
+Send `quality=high` on each request to select the model's Cache-DiT profile
+(Fn=1, Bn=0, warmup=4, residual threshold=0.04, at most one consecutive cached
+step). Cache-DiT changes the denoising computation, so compare output quality
+separately from the lossless profile:
+
+```bash
+curl -sS -X POST http://127.0.0.1:9102/v1/videos/sync \
+  -F 'prompt=In a snowy blue-purple forest, Ori carefully walks past a sleeping giant; footsteps crunch in the snow while the creature breathes and softly snorts.' \
+  -F 'width=1344' -F 'height=768' -F 'fps=24' \
+  -F 'num_inference_steps=50' -F 'flow_shift=12.0' \
+  -F 'audio_flow_shift=3.0' -F 'seed=1101' -F 'quality=high' \
+  -F 'extra_params={"task":"t2va","duration":5.0}' -o h3-optimized.mp4
+```
+
+Each feature is opt-in; compare one switch at a time against the same server,
+model, prompt, seed and warmup state. Record HTTP E2E, DiT time, peak NPU
+memory, output hashes and video quality. A fixed-sample hash match checks only
+that one request; it does not establish general quality equivalence.
+
 ### Recommended lossy configuration (Atlas 800I A2 / A3)
 
 Adds RainFusion block-sparse attention and INT8 online quantization on top of

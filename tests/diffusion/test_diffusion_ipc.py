@@ -35,6 +35,27 @@ from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 
+def test_h3_receive_zero_copy_keeps_mapping_alive(monkeypatch) -> None:
+    source = np.arange(32, dtype=np.float32)
+    sender = shared_memory.SharedMemory(create=True, size=source.nbytes)
+    np.ndarray(source.shape, dtype=source.dtype, buffer=sender.buf)[:] = source
+    handle = {
+        "name": sender.name,
+        "shape": list(source.shape),
+        "numpy_dtype": str(source.dtype),
+        "nbytes": source.nbytes,
+    }
+    monkeypatch.setattr(diffusion_ipc, "_H3_SHM_RECV_ZERO_COPY", True)
+    try:
+        received = diffusion_ipc._array_from_shm(handle)
+    finally:
+        sender.close()
+    assert isinstance(received.base, diffusion_ipc._SharedMemoryLease)
+    tensor = torch.from_numpy(received)
+    del received
+    torch.testing.assert_close(tensor, torch.from_numpy(source))
+
+
 def _large_numel(dtype: torch.dtype) -> int:
     return int(_SHM_TENSOR_THRESHOLD // torch.empty((), dtype=dtype).element_size()) + 1
 
