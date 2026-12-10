@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
@@ -59,6 +60,9 @@ class MiniMaxH3Model:
         self.model_rows = model_rows if model_rows is not None else tuple(row.clone() for row in rows)
         self._indices: tuple[torch.Tensor, ...] = ()
         self._indices_branch = None
+        self._refined_text = None
+        self._refined_text_branch = None
+        self._refined_text_hits = 0
 
     def rows_for(self, latents):
         """Fill reusable model inputs; valid until this request's next prediction."""
@@ -246,10 +250,50 @@ class MiniMaxH3ModelBatch:
                 )
             if pdd:
                 kwargs["pdd_step"] = evaluations[0].state.step_index
+            refined_text = None
+            if (
+                os.environ.get("VLLM_OMNI_H3_REUSE_REFINED_TEXT") == "1"
+                and len(models) == 1
+                and not pdd
+                and not transformer.training
+                and not torch.is_grad_enabled()
+                and not (
+                    context is not None
+                    and (
+                        getattr(context, "attention_schedule", None)
+                        or getattr(context, "attention_sigma_schedule", None)
+                    )
+                )
+            ):
+                from .minimax_h3_transformer import MiniMaxH3RefinedText
+
+                model = models[0]
+                if model._refined_text_branch is not model.branch:
+                    model._refined_text = MiniMaxH3RefinedText()
+                    model._refined_text_branch = model.branch
+                    model._refined_text_hits = 0
+                refined_text = model._refined_text
+                was_cached = refined_text.rows is not None
+                kwargs["refined_text"] = refined_text
             reference_kv_state = kwargs.get("reference_kv_state")
             if reference_kv_state is not None:
                 reference_kv_state.begin_step(evaluations[0].state.step_index, sigma=float(evaluations[0].sigmas[0]))
             video, audio = models[0].transformer(**kwargs)
+            if refined_text is not None:
+                if was_cached:
+                    model._refined_text_hits += 1
+                if model._refined_text_hits in (0, 1, 10, 20, 30, 40):
+                    print(
+                        "H3_REFINED_TEXT_REUSE",
+                        os.getpid(),
+                        "step",
+                        evaluations[0].state.step_index,
+                        "hits",
+                        model._refined_text_hits,
+                        "rows",
+                        tuple(refined_text.rows.shape),
+                        flush=True,
+                    )
             if reference_kv_state is not None:
                 reference_kv_state.end_step()
             check_request_cancellation()
