@@ -28,6 +28,12 @@ _ATTN_OUT_REFERENCE = os.environ.get("H3_PROB_ATTN_OUT_REFERENCE_DIR")
 _REPORTED = set()
 _REFERENCED = set()
 _ORIGINAL_LINEAR = F.linear
+_CHUNK_ROWS = int(os.environ.get("H3_PROB_LINEAR_CHUNK_ROWS", "512"))
+_REUSE_FP32_INPUT = os.environ.get("H3_PROB_LINEAR_REUSE_FP32_INPUT", "0") == "1"
+
+_INPUT_PREPARE_ROWS = 2048
+if _CHUNK_ROWS not in {512, 1024, 2048}:
+    raise ValueError("H3_PROB_LINEAR_CHUNK_ROWS must be 512, 1024 or 2048")
 
 
 def _scaled_half(tensor, target, label, *, maximum=None, checks=None):
@@ -40,6 +46,35 @@ def _scaled_half(tensor, target, label, *, maximum=None, checks=None):
         raise FloatingPointError(f"ProB local FP16 linear: non-finite range in {label}")
     divisor = 2.0 ** max(0, math.ceil(math.log2(maximum / target))) if maximum > target else 1.0
     return (wide / divisor).to(torch.float16), divisor, maximum
+
+
+def _scaled_input_chunks(flat, target, checks):
+    if _REUSE_FP32_INPUT:
+        for window_start in range(0, flat.shape[0], _INPUT_PREPARE_ROWS):
+            from bf16_expand.runtime import expand_or_float
+            from prob_layout_io import enabled
+
+            wide = expand_or_float(flat[window_start:window_start + _INPUT_PREPARE_ROWS],
+                                   enabled=enabled('LINEAR_INPUT_CORE'), diagnostics=False)
+            maxima = [wide[offset:offset + _CHUNK_ROWS].abs().max()
+                      for offset in range(0, wide.shape[0], _CHUNK_ROWS)]
+            maxima = torch.stack(maxima).cpu().tolist()
+            for offset in range(0, wide.shape[0], _CHUNK_ROWS):
+                start = window_start + offset
+                values, divisor, maximum = _scaled_half(
+                    wide[offset:offset + _CHUNK_ROWS], target, f"input at chunk {start}",
+                    maximum=maxima[offset // _CHUNK_ROWS], checks=checks)
+                yield start, min(start + _CHUNK_ROWS, flat.shape[0]), values, divisor, maximum
+            del wide
+        return
+    maxima = [flat[start:start + _CHUNK_ROWS].float().abs().max()
+              for start in range(0, flat.shape[0], _CHUNK_ROWS)]
+    maxima = torch.stack(maxima).cpu().tolist() if maxima else []
+    for start in range(0, flat.shape[0], _CHUNK_ROWS):
+        values, divisor, maximum = _scaled_half(
+            flat[start:start + _CHUNK_ROWS], target, f"input at chunk {start}",
+            maximum=maxima[start // _CHUNK_ROWS], checks=checks)
+        yield start, min(start + _CHUNK_ROWS, flat.shape[0]), values, divisor, maximum
 
 
 def scaled_fp16_linear(x, weight, bias=None, *, prefix="standalone"):
@@ -59,9 +94,6 @@ def scaled_fp16_linear(x, weight, bias=None, *, prefix="standalone"):
     checks = DeferredChecks(context) if check_enabled else None
     wh, ws, wmax = _scaled_half(weight, target, "weight", checks=checks)
     flat = x.reshape(-1, inner)
-    input_maxima = [flat[start:start + 512].float().abs().max()
-                    for start in range(0, flat.shape[0], 512)]
-    input_maxima = torch.stack(input_maxima).cpu().tolist() if input_maxima else []
     output = torch.empty((*x.shape[:-1], weight.shape[0]), device=x.device, dtype=x.dtype)
     flat_output = output.reshape(-1, weight.shape[0])
     observed = {"pid": os.getpid(), "prefix": prefix, "input_shape": list(x.shape),
@@ -69,14 +101,13 @@ def scaled_fp16_linear(x, weight, bias=None, *, prefix="standalone"):
                 "matmul_dtype": "torch.float16", "restore_dtype": "torch.float32",
                 "output_dtype": str(x.dtype), "weight_absmax": wmax, "weight_divisor": ws,
                 "input_absmax": 0.0, "input_divisors": [], "half_output_absmax": 0.0,
-                "restored_output_absmax": 0.0, "checks_enabled": check_enabled}
+                "restored_output_absmax": 0.0, "checks_enabled": check_enabled,
+                "chunk_rows": _CHUNK_ROWS, "reuse_fp32_input": _REUSE_FP32_INPUT,
+                "input_prepare_rows": _INPUT_PREPARE_ROWS if _REUSE_FP32_INPUT else None}
     report = diagnostics and prefix not in _REPORTED
     half_maxima = []
     restored_maxima = []
-    for start in range(0, flat.shape[0], 512):
-        end = min(start + 512, flat.shape[0])
-        xh, xs, xmax = _scaled_half(flat[start:end], target, f"input at chunk {start}",
-                                  maximum=input_maxima[start // 512], checks=checks)
+    for start, end, xh, xs, xmax in _scaled_input_chunks(flat, target, checks):
         half_output = _ORIGINAL_LINEAR(xh, wh)
         if checks is not None:
             checks.require_finite(half_output, f"FP16 product at chunk {start}", fp16_range=True)
@@ -85,7 +116,9 @@ def scaled_fp16_linear(x, weight, bias=None, *, prefix="standalone"):
             restored = restored + bias.float()
         if checks is not None:
             checks.require_finite(restored, f"restored FP32 output at chunk {start}")
-        converted = restored.to(x.dtype)
+        from prob_layout_io import linear_output
+
+        converted = linear_output(restored, x.dtype)
         if checks is not None:
             checks.require_finite(converted, f"model output at chunk {start}")
         flat_output[start:end].copy_(converted)

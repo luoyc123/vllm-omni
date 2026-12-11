@@ -1,67 +1,28 @@
-# Enabled only by h3-prob/env.sh. Spawned Omni workers inherit this path.
-from prob_attention import install
+"""Initialize service compatibility except for the opt-in CANN tiling helper."""
 
-install()
-
-# torch 2.10's generic allocator API does not dispatch to torch-npu post4.
-# Route cache release through the registered NPU API in this NPU-only venv.
-import torch
-
-if hasattr(torch, "npu"):
-    torch.accelerator.empty_cache = torch.npu.empty_cache
-
-# The H3 NPU encoder calls SwiGlu through torch-npu, whose ACLNN binary
-# excludes ascend910. Use its exact elementary definition on this SoC.
-import torch_npu
-from torch.nn import functional
-
-_original_swiglu = torch_npu.npu_swiglu
-
-
-def _prob_swiglu(x, dim=-1):
-    if x.device.type == "npu" and torch.npu.get_soc_version() == 103:
-        gate, up = x.chunk(2, dim=dim)
-        return functional.silu(gate.contiguous()) * up.contiguous()
-    return _original_swiglu(x, dim=dim)
-
-
-torch_npu.npu_swiglu = _prob_swiglu
-
-# The checkpoint video VAE calls Tensor.nan_to_num after SDPA. Its ProB
-# NanToNum kernel is unavailable. Preserve exact replacements through CPU.
-_original_nan_to_num = torch.Tensor.nan_to_num
-
-
-def _prob_nan_to_num(x, nan=0.0, posinf=None, neginf=None):
-    if x.device.type == "npu" and torch.npu.get_soc_version() == 103:
-        return _original_nan_to_num(x.cpu(), nan=nan, posinf=posinf, neginf=neginf).to(x.device)
-    return _original_nan_to_num(x, nan=nan, posinf=posinf, neginf=neginf)
-
-
-torch.Tensor.nan_to_num = _prob_nan_to_num
-
-# Separate opt-in from attention. Registered parameters and H3 interfaces stay BF16.
 import os
+import sys
 
-if os.environ.get("H3_PROB_MODULATION_FP32_GATHER", "0") == "1":
-    from prob_modulation import install as install_modulation
+argument = os.path.realpath(sys.argv[0]) if sys.argv else ''
+skip_service = (os.environ.get('H3_PROB_COMPILER_MINIMAL_STARTUP', '0') == '1'
+                and argument.startswith('/usr/local/Ascend/')
+                and os.path.basename(argument) == 'ascendc_gen_tiling_struct_isolate.py')
+if skip_service:
+    directory = os.environ.get('H3_PROB_COMPILER_STARTUP_DIR')
+    if directory:
+        import json
+        import time
 
-    install_modulation()
+        os.makedirs(directory, exist_ok=True)
+        descriptor = os.open(os.path.join(directory, f'helper-{os.getpid()}.json'),
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.write(descriptor, json.dumps({'pid': os.getpid(), 'ppid': os.getppid(),
+                'time': time.time(), 'argv': sys.argv, 'skipped_service_setup': True,
+                'torch_loaded': 'torch' in sys.modules, 'torch_npu_loaded': 'torch_npu' in sys.modules}).encode())
+        finally:
+            os.close(descriptor)
+else:
+    import importlib
 
-if (os.environ.get("H3_PROB_QKV_FP16", "0") == "1"
-        or os.environ.get("H3_PROB_MLP_UP_FP16", "0") == "1"
-        or os.environ.get("H3_PROB_MLP_DOWN_FP16", "0") == "1"
-        or os.environ.get("H3_PROB_ATTN_OUT_FP16", "0") == "1"):
-    from prob_linear import install as install_qkv_fp16
-
-    install_qkv_fp16()
-
-if os.environ.get("H3_PROB_DENOISE_TIMING_DIR"):
-    from prob_denoise_timing import install as install_denoise_timing
-
-    install_denoise_timing(os.environ["H3_PROB_DENOISE_TIMING_DIR"])
-
-if os.environ.get("H3_PROB_T2VA_IDLE_CPU", "0") == "1":
-    from prob_t2va_idle_cpu import install as install_t2va_idle_cpu
-
-    install_t2va_idle_cpu()
+    importlib.import_module('prob_service_setup')

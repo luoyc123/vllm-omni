@@ -97,6 +97,11 @@ def scaled_dot_product_attention(
                 "qk_fp16_absmax": 0.0, "pv_fp16_absmax": 0.0,
             }
     outputs = []
+    direct_output = None
+    use_direct = False
+    if fp16_compute and checks is not None and os.environ.get("H3_PROB_ATTN_DIRECT_STORE", "1") == "1":
+        from prob_direct_output import enabled, prepare, store
+        use_direct = enabled(query, value, fp16_compute, output_dtype) and not key.requires_grad
     key_t = key.transpose(-1, -2)
     for start in range(0, query.shape[-2], 128):
         end = min(start + 128, query.shape[-2])
@@ -131,8 +136,16 @@ def scaled_dot_product_attention(
             checks.require_finite(pv, f"restored PV result at chunk {start}")
         if record is not None and pv.numel():
             pv_maxima.append(pv.abs().max())
-        outputs.append(pv.to(output_dtype) if fp16_compute else pv)
-    result = torch.cat(outputs, dim=-2)
+        if use_direct:
+            if direct_output is None:
+                shape = list(pv.shape)
+                shape[-2] = query.shape[-2]
+                prepare(math.prod(shape[:-2]), shape[-2], shape[-1])
+                direct_output = torch.empty(shape, device=pv.device, dtype=output_dtype)
+            store(pv.contiguous(), direct_output, start)
+        else:
+            outputs.append(pv.to(output_dtype) if fp16_compute else pv)
+    result = direct_output if use_direct else torch.cat(outputs, dim=-2)
     if checks is not None:
         checks.finish()
     if record is not None:
@@ -140,6 +153,8 @@ def scaled_dot_product_attention(
         if len(maxima) == 2:
             record["qk_fp16_absmax"], record["pv_fp16_absmax"] = torch.stack(maxima).cpu().tolist()
         record["finite_checks_enabled"] = _CHECK_FP16
+        record["direct_store"] = use_direct
+        record["direct_store_writes"] = (query.shape[-2] + 127) // 128 if use_direct else 0
         os.makedirs(_DIAGNOSTICS_DIR, exist_ok=True)
         with open(os.path.join(_DIAGNOSTICS_DIR, f"attention-{os.getpid()}.jsonl"), "a") as stream:
             stream.write(json.dumps(record) + "\n")
